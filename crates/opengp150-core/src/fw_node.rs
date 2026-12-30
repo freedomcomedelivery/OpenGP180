@@ -26,7 +26,7 @@ use crate::{
     CMD_PRESET_READ, CMD_PRESET_RENAME, CMD_PRESET_SAVE, CMD_SESSION_OPEN, CMD_SLOTS_ALT,
     CMD_SLOTS_CAB, CMD_SLOTS_NAM, CMD_SUITE_FW_HEAD, CMD_UPLOAD_ALT, CMD_UPLOAD_CAB,
     CMD_UPLOAD_NAM, CUSTOM_LCD_WIRE_LEN, CustomExtDiag, CustomFwInfo, CustomLcdLayout,
-    CustomNamDiag, CustomTelemetry, DEVICE_ID_GP150,
+    CustomNamDiag, CustomTelemetry,
     DrumState, FwUpdateStatus, GlobalSettings, MAX_SLOT_PARAMS, MODEL_SELECT_PARAM_IDX,
     PRESET_BPM_OFFSET, PRESET_EXT_PARAMS_OFFSET, PRESET_LEN,
     PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V3, PRESET_SCHEMA_V9, PRESET_SLOT_COUNT, PRESET_SLOT_MAX,
@@ -243,11 +243,21 @@ pub struct MidiProcessOutcome {
     pub feedback: [u8; 3],
 }
 
+mod preset;
+pub use preset::{PresetHeader, PresetSnapshot, PresetWriter};
+
+#[cfg(feature = "gp180-board")]
+mod gp180;
+#[cfg(feature = "gp180-board")]
+pub use gp180::ChainEditError;
+
 /// Complete fixed-memory custom GP-150 firmware state machine (`FwNode`).
 ///
 /// Shared identically by the bare-metal ARM Cortex-M7F firmware binary (`opengp150-fw`)
 /// and the desktop `opengp150` virtual custom-firmware link.
 pub struct FwNode {
+    #[cfg(feature = "gp180-board")]
+    device: crate::Device,
     pub dsp: DspEngine,
     pub spi_tx_ring: ByteRing,
     pub spi_rx_ring: ByteRing,
@@ -417,6 +427,8 @@ impl FwNode {
     /// Zero-initialized `const` constructor so static bare-metal instances sit strictly in `.bss`.
     pub const fn new() -> Self {
         Self {
+            #[cfg(feature = "gp180-board")]
+            device: crate::Device::Gp150,
             dsp: DspEngine::zeroed(),
             spi_tx_ring: ByteRing::new(),
             spi_rx_ring: ByteRing::new(),
@@ -680,7 +692,15 @@ impl FwNode {
             CustomLcdLayout::default_for_screen(crate::CUSTOM_LCD_SCREEN_STOMP);
         self.pending_lcd_layout_save = false;
         self.pending_lcd_view_activate = false;
-        self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
+        self.init_preset_bank();
+        self.looper.init_defaults();
+        self.sync_dsp_from_active();
+        self.mark_preset_saved();
+    }
+
+    fn init_preset_bank(&mut self) {
+        let (clean, label) = self.default_preset_names();
+        self.write_preset_snapshot(PRESET_SLOT_MIN, clean);
         let base_scenes = PresetScenes::from_preset_bytes(&self.active_preset);
         self.active_scenes = base_scenes;
         let active_copy = self.active_preset;
@@ -689,7 +709,6 @@ impl FwNode {
             let mut tmp = active_copy;
             tmp[4..6].copy_from_slice(&(i as u16).to_le_bytes());
             tmp[0x2c..0x3c].fill(0);
-            let label = b"OpenGP150 Bank";
             tmp[0x2c..0x2c + label.len()].copy_from_slice(label);
             if i == PRESET_SLOT_MIN as usize {
                 tmp = active_copy;
@@ -702,9 +721,6 @@ impl FwNode {
         if self.seed_opening_preset {
             self.apply_factory_opening_preset();
         }
-        self.looper.init_defaults();
-        self.sync_dsp_from_active();
-        self.mark_preset_saved();
     }
 
     /// Factory opening preset (`P001`, "Punky"): parallel dual-amp rhythm tone (Brit Stack 800 + Dual Tread Ch3)
@@ -712,6 +728,22 @@ impl FwNode {
     /// Only seeded when presets are initialized from factory defaults (blank flash or explicit factory reset);
     /// presets restored from flash always win, so a user's own saved P001 is never replaced.
     pub fn apply_factory_opening_preset(&mut self) {
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 {
+            return;
+        }
+        self.configure_punky();
+        self.write_preset_snapshot(PRESET_SLOT_MIN, b"Punky");
+        let p1 = self.active_preset;
+        self.bank_presets_mut()[PRESET_SLOT_MIN as usize] = p1;
+        let p1_scenes = PresetScenes::from_preset_bytes(&p1);
+        self.active_scenes = p1_scenes;
+        self.bank_scenes_mut()[PRESET_SLOT_MIN as usize] = p1_scenes;
+    }
+
+    /// Both boards start with the same clean DSP state. Keep the sound
+    /// independent of slot assignment and panel-specific block numbering.
+    pub(crate) fn configure_punky(&mut self) {
         fn put(dsp: &mut crate::dsp::DspEngine, slot: usize, id: u32, on: bool, p: &[(usize, f32)]) {
             let s = &mut dsp.slots[slot];
             s.effect_id = id;
@@ -782,40 +814,35 @@ impl FwNode {
         );
         put(&mut self.dsp, 11, 0xE40B_0000, true, &[(0, 78.0)]);
         self.dsp.order = [5, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11];
-        self.write_preset_snapshot(PRESET_SLOT_MIN, b"Punky");
-        let p1 = self.active_preset;
-        self.bank_presets_mut()[PRESET_SLOT_MIN as usize] = p1;
-        let p1_scenes = PresetScenes::from_preset_bytes(&p1);
-        self.active_scenes = p1_scenes;
-        self.bank_scenes_mut()[PRESET_SLOT_MIN as usize] = p1_scenes;
+    }
+
+    fn nam_reference(&self, value: f32) -> f32 {
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 {
+            return value.max(1.0);
+        }
+        value.clamp(1.0, NAM_BANK as f32)
+    }
+
+    fn default_preset_names(&self) -> (&'static [u8], &'static [u8]) {
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 {
+            return (b"OpenGP180 Clean", b"OpenGP180 Bank");
+        }
+        (b"OpenGP150 Clean", b"OpenGP150 Bank")
     }
 
     fn write_preset_snapshot(&mut self, slot: u16, name: &[u8]) {
         self.active_slot = slot;
-        self.active_preset.fill(0);
-        self.active_preset[0..2].copy_from_slice(&0x3011u16.to_le_bytes());
-        self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
-        self.active_preset[8..10].copy_from_slice(&0x3010u16.to_le_bytes());
-        self.active_preset[12..14].copy_from_slice(&DEVICE_ID_GP150.to_le_bytes());
-        self.active_preset[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2]
-            .copy_from_slice(&PRESET_SCHEMA_V9.to_le_bytes());
-        self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
-            .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
-        let n = name.len().min(16);
-        self.active_preset[0x2c..0x2c + n].copy_from_slice(&name[..n]);
-        for (dst, &r) in self.active_preset[0x6c..0x78].iter_mut().zip(self.dsp.routes.iter()) {
-            *dst = r.min(2);
-        }
-        self.active_preset[0x78..0x84].copy_from_slice(&self.dsp.order);
-
+        #[cfg(feature = "gp180-board")]
+        let id = self.device.profile().preset_id;
+        #[cfg(not(feature = "gp180-board"))]
+        let id = crate::DEVICE_ID_GP150;
+        let mut writer = PresetWriter::new(
+            &mut self.active_preset, id, PresetHeader::Bank(slot), name, self.dsp.tempo_bpm, &self.dsp.order,
+        );
         for (i, s) in self.dsp.slots.iter().enumerate() {
-            let base = 0x84 + i * 0x44;
-            self.active_preset[base] = u8::from(s.enabled);
-            self.active_preset[base + 4..base + 8].copy_from_slice(&s.effect_id.to_le_bytes());
-            for (p_idx, &val) in s.params.iter().enumerate() {
-                let off = preset_param_offset(i, p_idx);
-                self.active_preset[off..off + 4].copy_from_slice(&val.to_le_bytes());
-            }
+            writer.block(i, s.enabled, s.effect_id, self.dsp.routes[i], &s.params);
         }
     }
 
@@ -907,7 +934,15 @@ impl FwNode {
             self.active_preset[PRESET_SCHEMA_OFFSET],
             self.active_preset[PRESET_SCHEMA_OFFSET + 1],
         ]) < PRESET_SCHEMA_V3;
-        let _ = migrate_legacy_preset_bytes(&mut self.active_preset);
+        #[cfg(feature = "gp180-board")]
+        let migrate = self.device == crate::Device::Gp150
+            && self.active_preset[12..14] != crate::Device::Gp180.profile().preset_id.to_le_bytes();
+        #[cfg(not(feature = "gp180-board"))]
+        let migrate = true;
+        let legacy_schema = migrate && legacy_schema;
+        if migrate {
+            let _ = migrate_legacy_preset_bytes(&mut self.active_preset);
+        }
         self.dsp.tempo_bpm = if self.drum.enabled && self.drum.sync {
             self.drum.bpm.clamp(40, 250)
         } else {
@@ -988,6 +1023,17 @@ impl FwNode {
         self.sync_active_nam_and_cab_assets();
     }
 
+    /// An OGFX category is for browsing. It never grants a plug-in's
+    /// parameters the special meaning of a built-in model's selectors.
+    #[inline]
+    fn builtin_category(&self, id: u32, slot: usize) -> usize {
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 && crate::is_user_fx_id(id) {
+            return crate::CATEGORY_COUNT;
+        }
+        effect_category_from_id(id, slot)
+    }
+
     /// Synchronizes active `NAM` (`cat == 3`, up to 2 distinct chain slots for Dual NAM Series),
     /// `CAB` (`cat == 6`), and `AMP MIX` (`cat == 12`) DSP engines from preset slots.
     pub fn sync_active_nam_and_cab_assets(&mut self) {
@@ -1000,9 +1046,14 @@ impl FwNode {
             if crate::is_effect_empty(self.dsp.slots[i].effect_id) {
                 continue;
             }
-            let cat = effect_category_from_id(self.dsp.slots[i].effect_id, i);
+            let cat = self.builtin_category(self.dsp.slots[i].effect_id, i);
             let en = self.dsp.slots[i].enabled;
             if cat == 3 {
+                #[cfg(feature = "gp180-board")]
+                if self.device == crate::Device::Gp180 {
+                    self.bind_gp180_nam(i, &mut nam_chain_slots);
+                    continue;
+                }
                 let raw_slot = self.dsp.slots[i].params[NAM_SLOT_PARAM_IDX];
                 if !raw_slot.is_finite() || raw_slot < 1.0 || raw_slot > NAM_BANK as f32 {
                     let clamped = if !raw_slot.is_finite() || raw_slot < 1.0 {
@@ -1049,7 +1100,7 @@ impl FwNode {
         let pref_f = self.global.ir_taps_pref.min(2) as f32;
         for cab_pos in 0..BLOCK_COUNT {
             if !crate::is_effect_empty(self.dsp.slots[cab_pos].effect_id)
-                && effect_category_from_id(self.dsp.slots[cab_pos].effect_id, cab_pos) == 6
+                && self.builtin_category(self.dsp.slots[cab_pos].effect_id, cab_pos) == 6
             {
                 self.dsp.slots[cab_pos].params[crate::CAB_IR_RES_PARAM_IDX] = pref_f;
                 let off = preset_param_offset(cab_pos, crate::CAB_IR_RES_PARAM_IDX);
@@ -1104,6 +1155,12 @@ impl FwNode {
         }) else {
             return;
         };
+        // Only serial engine A has a scene cache. If A is a native
+        // SnapTone, neither it nor B should fill this cache.
+        #[cfg(feature = "gp180-board")]
+        if self.gp180_native_nam(nam_chain_slot) {
+            return;
+        }
         let off = preset_param_offset(nam_chain_slot, NAM_SLOT_PARAM_IDX);
         let base_f = f32::from_le_bytes([
             self.active_preset[off],
@@ -1115,6 +1172,12 @@ impl FwNode {
             (base_f.clamp(1.0, NAM_BANK as f32) + 0.5) as u8
         } else {
             1
+        };
+        #[cfg(feature = "gp180-board")]
+        let base_idx = if self.device == crate::Device::Gp180 && base_f > NAM_BANK as f32 {
+            0
+        } else {
+            base_idx
         };
         let mut wanted = [0u8; SCENE_COUNT];
         for i in 0..SCENE_COUNT {
@@ -1276,15 +1339,26 @@ impl FwNode {
     }
 
     pub fn nam_diag(&self) -> CustomNamDiag {
-        let (slot_enabled, nam_route, nam_slot) = if let Some((nam_idx, s)) = self
+        let serial = self
             .dsp
             .slots
             .iter()
             .enumerate()
             .find(|&(i, s)| {
+                #[cfg(feature = "gp180-board")]
+                if self.gp180_native_nam(i) {
+                    return false;
+                }
                 !crate::is_effect_empty(s.effect_id)
                     && effect_category_from_id(s.effect_id, i) == 3
-            }) {
+            });
+        let nam = &self.dsp.nam;
+        #[cfg(feature = "gp180-board")]
+        let nam = serial
+            .filter(|_| self.device == crate::Device::Gp180)
+            .map(|(i, _)| self.dsp.gp180_diag_nam(i))
+            .unwrap_or(nam);
+        let (slot_enabled, nam_route, nam_slot) = if let Some((nam_idx, s)) = serial {
             (
                 s.enabled,
                 self.dsp.routes[nam_idx].min(2),
@@ -1305,11 +1379,11 @@ impl FwNode {
             | (u8::from(slot_enabled) << 1)
             | (u8::from(self.dsp.cab_last_deduped) << 2);
         CustomNamDiag {
-            nam_loaded: self.dsp.nam.loaded,
-            nam_active: self.dsp.nam.loaded && slot_enabled,
+            nam_loaded: nam.loaded,
+            nam_active: nam.loaded && slot_enabled,
             nam_slot,
-            nam_channels: self.dsp.nam.active_channels,
-            nam_layers: self.dsp.nam.active_layers,
+            nam_channels: nam.active_channels,
+            nam_layers: nam.active_layers,
             nam_route,
             overrun_skips: self.dsp.overrun_skips,
             nam_frames: self.dsp.nam_frames,
@@ -1318,12 +1392,12 @@ impl FwNode {
             nam_cycles: self.dsp.nam_cycles,
             cab_cycles: self.dsp.cab_cycles,
             isr_cycles: self.dsp.isr_cycles,
-            nam_activation: self.dsp.nam.activation,
+            nam_activation: nam.activation,
             flags,
             cpu_mhz: self.dsp.cpu_mhz,
             die_temp_c: self.dsp.die_temp_c,
-            weight_crc32: self.dsp.nam.weight_crc32,
-            dc_offset: self.dsp.nam.dc_offset_estimate,
+            weight_crc32: nam.weight_crc32,
+            dc_offset: nam.dc_offset_estimate,
             bt_corr: self.bt_corr,
             bt_corr_valid: u8::from(self.bt_corr_valid),
             wb_cycles: self.dsp.wb_cycles,
@@ -1418,6 +1492,22 @@ impl FwNode {
         right: &mut [f32],
         usb_loop: Option<&mut crate::dsp::UsbFxLoopBlock<'_>>,
     ) {
+        self.service_stereo_audio_block_inner(
+            left, right, usb_loop,
+            #[cfg(feature = "gp180-board")]
+            None,
+        );
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    fn service_stereo_audio_block_inner(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        usb_loop: Option<&mut crate::dsp::UsbFxLoopBlock<'_>>,
+        #[cfg(feature = "gp180-board")]
+        native: Option<crate::dsp::NativeInsert<'_>>,
+    ) {
         self.drain_spi_bridge();
         self.dsp.spillover_enabled = self.global.preset_spillover;
         if self.exp1_disengage_blocks != 0 || self.exp2_disengage_blocks != 0 {
@@ -1455,7 +1545,11 @@ impl FwNode {
         if self.tuner.enabled && (self.tuner.mode == 0 || self.tuner.mode == 2) {
             self.dsp.global_bypass = true;
         }
-        self.dsp.process_stereo_block_with_usb_loop(left, right, usb_loop);
+        self.dsp.process_stereo_block_with_insert(
+            left, right, usb_loop,
+            #[cfg(feature = "gp180-board")]
+            native,
+        );
         self.dsp.global_bypass = prev_bypass;
         if self.looper.post_fx && !matches!(self.looper.state, LooperState::Empty | LooperState::Stopped) {
             self.looper_process_audio_block(left, right);
@@ -1789,8 +1883,8 @@ impl FwNode {
                 self.dsp.slots[s].enabled = false;
                 continue;
             }
-            let cat = effect_category_from_id(base_eid, s);
-            let target_eid = if sc.slot_model_overrides[s] != 0xFF {
+            let cat = self.builtin_category(base_eid, s);
+            let target_eid = if cat < crate::CATEGORY_COUNT && sc.slot_model_overrides[s] != 0xFF {
                 effect_id_for_model(cat, sc.slot_model_overrides[s] as usize)
             } else {
                 base_eid
@@ -1833,7 +1927,7 @@ impl FwNode {
                 }
                 if cat == 3 && p == NAM_SLOT_PARAM_IDX {
                     val = if val.is_finite() {
-                        val.clamp(1.0, NAM_BANK as f32)
+                        self.nam_reference(val)
                     } else {
                         1.0
                     };
@@ -1845,12 +1939,22 @@ impl FwNode {
                         .is_some_and(|d| crate::midi::is_discrete_unit(d.unit));
                     self.dsp.queue_midi_smooth_param(s, p, val, is_disc);
                     if cat == 3 && p == NAM_SLOT_PARAM_IDX {
+                        #[cfg(feature = "gp180-board")]
+                        if self.gp180_native_nam(s) {
+                            continue;
+                        }
                         let raw_t = (val.max(0.0) + 0.5) as usize;
                         let target_slot = if (1..=NAM_BANK).contains(&raw_t) && self.nam_bank_ok[raw_t - 1] {
                             raw_t
                         } else {
                             0
                         };
+                        #[cfg(feature = "gp180-board")]
+                        if self.device == crate::Device::Gp180 && self.dsp.nam_instance(s) != Some(0) {
+                            // Only A has a pre-staged scene cache.
+                            need_asset_sync |= self.loaded_nam_b_slot != Some(target_slot);
+                            continue;
+                        }
                         if self.loaded_nam_slot != Some(target_slot) {
                             let cached_ptr = {
                                 let cache = self.scene_nam_cache_mut();
@@ -2064,27 +2168,7 @@ impl FwNode {
                     sb.reset_defaults();
                 }
                 self.invalidate_scene_nam_cache();
-                self.write_preset_snapshot(PRESET_SLOT_MIN, b"OpenGP150 Clean");
-                let base_scenes = PresetScenes::from_preset_bytes(&self.active_preset);
-                self.active_scenes = base_scenes;
-                let active_copy = self.active_preset;
-                let bank_presets = self.bank_presets_mut();
-                for i in (PRESET_SLOT_MIN as usize)..=(PRESET_SLOT_MAX as usize) {
-                    let mut tmp = active_copy;
-                    tmp[4..6].copy_from_slice(&(i as u16).to_le_bytes());
-                    if i != PRESET_SLOT_MIN as usize {
-                        tmp[0x2c..0x3c].fill(0);
-                        let label = b"OpenGP150 Bank";
-                        tmp[0x2c..0x2c + label.len()].copy_from_slice(label);
-                    }
-                    bank_presets[i] = tmp;
-                }
-                for bs in self.bank_scenes_mut().iter_mut() {
-                    *bs = base_scenes;
-                }
-                if self.seed_opening_preset {
-                    self.apply_factory_opening_preset();
-                }
+                self.init_preset_bank();
                 self.sync_dsp_from_active();
                 self.mark_preset_saved();
             }
@@ -2291,7 +2375,7 @@ impl FwNode {
         if crate::is_effect_empty(self.dsp.slots[s].effect_id) {
             return;
         }
-        let cat = effect_category_from_id(self.dsp.slots[s].effect_id, s);
+        let cat = self.builtin_category(self.dsp.slots[s].effect_id, s);
         let cur_model = effect_model_from_id(self.dsp.slots[s].effect_id, s);
         let safe_val = if val.is_finite() { val } else { 0.0 };
         let sc_idx = self.active_scenes.active_scene.min((SCENE_COUNT - 1) as u8) as usize;
@@ -2324,8 +2408,14 @@ impl FwNode {
             return;
         }
         let p = param_idx.min(MAX_SLOT_PARAMS - 1);
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 && cat == crate::CAT_AMP_MIX && matches!(p, 0 | 6)
+            && self.dsp.slots[s].enabled && safe_val >= 7.5 && self.dsp.serial_nam_busy()[p / 6]
+        {
+            return;
+        }
         let eff_val = if cat == 3 && p == NAM_SLOT_PARAM_IDX {
-            safe_val.clamp(1.0, NAM_BANK as f32)
+            self.nam_reference(safe_val)
         } else {
             safe_val
         };
@@ -2360,15 +2450,22 @@ impl FwNode {
         if cat == 6 && p == CAB_IR_SLOT_PARAM_IDX {
             self.select_cab_ir((eff_val.max(0.0) + 0.5) as usize);
         } else if cat == 3 && p == NAM_SLOT_PARAM_IDX {
+            #[cfg(feature = "gp180-board")]
+            if self.gp180_native_nam(s) {
+                return;
+            }
+            #[cfg(feature = "gp180-board")]
+            let Some(nam_ord) = self.dsp.nam_instance(s) else { return };
+            #[cfg(not(feature = "gp180-board"))]
             let nam_ord = (0..BLOCK_COUNT)
                 .filter_map(|pos| {
                     let si = (self.dsp.order[pos] as usize).min(BLOCK_COUNT - 1);
                     let eid = self.dsp.slots[si].effect_id;
-                    (!crate::is_effect_empty(eid) && effect_category_from_id(eid, si) == 3).then_some(si)
+                    (!crate::is_effect_empty(eid) && self.builtin_category(eid, si) == 3).then_some(si)
                 })
                 .position(|si| si == s)
                 .unwrap_or(0);
-            let slot_idx_1 = (eff_val.clamp(1.0, NAM_BANK as f32) + 0.5) as usize;
+            let slot_idx_1 = (eff_val + 0.5) as usize;
             if nam_ord == 0 {
                 self.select_nam_model(slot_idx_1);
             } else {
@@ -2399,7 +2496,7 @@ impl FwNode {
     pub fn sync_cab_match_for_amp(&mut self, amp_slot: usize) {
         let s = amp_slot.min(BLOCK_COUNT - 1);
         let eid = self.dsp.slots[s].effect_id;
-        if crate::is_effect_empty(eid) || effect_category_from_id(eid, s) != 4 {
+        if crate::is_effect_empty(eid) || self.builtin_category(eid, s) != 4 {
             return;
         }
         let model = effect_model_from_id(eid, s);
@@ -2412,7 +2509,7 @@ impl FwNode {
         ) as u8 as f32;
         for c_idx in 0..BLOCK_COUNT {
             let c_eid = self.dsp.slots[c_idx].effect_id;
-            if crate::is_effect_empty(c_eid) || effect_category_from_id(c_eid, c_idx) != 6 {
+            if crate::is_effect_empty(c_eid) || self.builtin_category(c_eid, c_idx) != 6 {
                 continue;
             }
             if self.dsp.slots[c_idx].params[CAB_IR_SLOT_PARAM_IDX] >= 0.5 {
@@ -2449,7 +2546,10 @@ impl FwNode {
         if !self.dsp.slots[slot_i].enabled {
             return;
         }
-        if enabled_nam_count == 0 {
+        let busy = [enabled_nam_count > 0, enabled_nam_count > 1];
+        #[cfg(feature = "gp180-board")]
+        let busy = if self.device == crate::Device::Gp180 { self.dsp.serial_nam_busy() } else { busy };
+        if !busy[0] {
             let src_a_p = self.dsp.slots[slot_i].params[0];
             let src_a = if src_a_p.is_finite() {
                 (src_a_p.clamp(0.0, (7 + NAM_BANK) as f32) + 0.5) as usize
@@ -2458,11 +2558,10 @@ impl FwNode {
             };
             if src_a >= 8 {
                 let nam_slot = (src_a - 7).clamp(1, NAM_BANK);
-                self.dsp.set_active_scene_nam_ptr(None);
                 self.select_nam_model(nam_slot);
             }
         }
-        if enabled_nam_count < 2 {
+        if !busy[1] {
             let src_b_p = self.dsp.slots[slot_i].params[6];
             let src_b = if src_b_p.is_finite() {
                 (src_b_p.clamp(0.0, (7 + NAM_BANK) as f32) + 0.5) as usize
@@ -2652,6 +2751,12 @@ impl FwNode {
     /// Borrows directly from `.sdram_bss` / `self.nam_bank` with zero stack copy!
     #[inline(never)]
     pub fn select_nam_model(&mut self, idx: usize) {
+        // A scene points into the preloaded cache. Its slot number does
+        // not describe the resident engine after dropping that pointer.
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 && self.dsp.active_scene_nam_ptr.is_some() {
+            self.loaded_nam_slot = None;
+        }
         self.dsp.set_active_scene_nam_ptr(None);
         let has_user = (1..=NAM_BANK).contains(&idx) && self.nam_bank_ok[idx - 1];
         if !has_user {
@@ -3026,6 +3131,10 @@ impl FwNode {
     }
 
     pub fn can_set_slot_effect(&self, slot_idx: usize, effect_id: u32) -> bool {
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 {
+            return self.check_slot_effect(slot_idx, effect_id).is_ok();
+        }
         crate::is_effect_empty(effect_id)
             || effect_category_from_id(effect_id, slot_idx) != crate::CAT_USB_FX_LOOP
             || !self.dsp.slots.iter().enumerate().any(|(slot, fx)| {
@@ -3036,12 +3145,20 @@ impl FwNode {
     }
 
     pub fn set_slot_effect_id(&mut self, slot_idx: usize, effect_id: u32) {
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 && !self.can_set_slot_effect(slot_idx, effect_id) {
+            return;
+        }
+        self.apply_slot_effect(slot_idx, effect_id);
+    }
+
+    fn apply_slot_effect(&mut self, slot_idx: usize, effect_id: u32) {
         let s = slot_idx.min(BLOCK_COUNT - 1);
         let base = 0x84 + s * 0x44;
         if crate::is_effect_empty(effect_id) {
             let old_id = self.dsp.slots[s].effect_id;
             let was_nam = !crate::is_effect_empty(old_id)
-                && effect_category_from_id(old_id, s) == 3;
+                && self.builtin_category(old_id, s) == 3;
             self.dsp.slots[s].enabled = false;
             self.dsp.slots[s].effect_id = crate::EFFECT_ID_EMPTY;
             self.dsp.slots[s].params = [0.0; MAX_SLOT_PARAMS];
@@ -3060,12 +3177,12 @@ impl FwNode {
         let old_cat = if crate::is_effect_empty(old_id) {
             255
         } else {
-            effect_category_from_id(old_id, s)
+            self.builtin_category(old_id, s)
         };
         if old_id != effect_id {
             let old_empty = crate::is_effect_empty(old_id);
             let old_m = effect_model_from_id(old_id, s);
-            let new_cat = effect_category_from_id(effect_id, s);
+            let new_cat = self.builtin_category(effect_id, s);
             let new_m = effect_model_from_id(effect_id, s);
             let old_p = self.dsp.slots[s].params;
             self.dsp.slots[s].effect_id = effect_id;
@@ -3076,6 +3193,7 @@ impl FwNode {
             }
 
             let layout_differs = old_empty
+                || (new_cat == crate::CATEGORY_COUNT && (old_id & 0xFF) != (effect_id & 0xFF))
                 || old_cat != new_cat
                 || (new_cat == 0 && (old_m == 0) != (new_m == 0))
                 || (new_cat == 4 && old_m != new_m)
@@ -3083,6 +3201,10 @@ impl FwNode {
                 || new_cat == 8;
             if layout_differs {
                 let mut next_p = default_params_for_effect(effect_id, s);
+                #[cfg(feature = "gp180-board")]
+                if new_cat == crate::CATEGORY_COUNT {
+                    self.gp180_user_fx_defaults(effect_id, &mut next_p);
+                }
                 if new_cat == 3 && next_p[NAM_SLOT_PARAM_IDX] < 0.5 {
                     if let Some(first_ok) = self.nam_bank_ok.iter().position(|&ok| ok) {
                         next_p[NAM_SLOT_PARAM_IDX] = (first_ok + 1) as f32;
@@ -3107,7 +3229,7 @@ impl FwNode {
             }
         }
         self.active_preset[base + 4..base + 8].copy_from_slice(&effect_id.to_le_bytes());
-        let final_cat = effect_category_from_id(effect_id, s);
+        let final_cat = self.builtin_category(effect_id, s);
         if matches!(old_cat, 3 | 6 | crate::CAT_AMP_MIX)
             || matches!(final_cat, 3 | 6 | crate::CAT_AMP_MIX)
         {
@@ -3480,8 +3602,11 @@ impl FwNode {
             } else {
                 0
             };
-            out.feedback_len = 3;
-            out.feedback = [0xB0 | ch, stomp.trigger_num & 0x7F, if want_active { 127 } else { 0 }];
+            (out.feedback, out.feedback_len) = MidiMessage::ControlChange {
+                ch,
+                cc: stomp.trigger_num,
+                val: if want_active { 127 } else { 0 },
+            }.wire_bytes();
             self.midi_router.usb_tx_cnt = self.midi_router.usb_tx_cnt.wrapping_add(1);
         }
         out
@@ -3864,8 +3989,10 @@ impl FwNode {
                 out.switched_preset = true;
                 out.need_ui_redraw = true;
                 if self.global.midi_tx_feedback && out.feedback_len == 0 {
-                    out.feedback_len = 2;
-                    out.feedback = [0xC0 | (ch & 0x0F), ((slot - 1) as u8) & 0x7F, 0];
+                    (out.feedback, out.feedback_len) = MidiMessage::ProgramChange {
+                        ch,
+                        pgm: (slot - 1) as u8,
+                    }.wire_bytes();
                     self.midi_router.usb_tx_cnt = self.midi_router.usb_tx_cnt.wrapping_add(1);
                 }
             }
@@ -3879,7 +4006,7 @@ impl FwNode {
                     out.handled = true;
                 }
                 if self.global.global_cc_vol != 0xFF && c == self.global.global_cc_vol {
-                    self.global.output_vol = ((val as u16) * 100 / 127) as u8;
+                    self.global.output_vol = crate::midi::cc_percent(val);
                     out.handled = true;
                     out.dirty_global = true;
                     out.need_ui_redraw = true;
@@ -3904,19 +4031,19 @@ impl FwNode {
                         // Note: CC#48 maps to NR (slot 5), NOT slot 0.
                         match c {
                             7 => {
-                                self.global.output_vol = ((val as u16) * 100 / 127) as u8;
+                                self.global.output_vol = crate::midi::cc_percent(val);
                                 out.handled = true;
                                 out.dirty_global = true;
                                 out.need_ui_redraw = true;
                             }
                             11 => {
-                                let pct = ((val as u16) * 100 / 127) as u8;
+                                let pct = crate::midi::cc_percent(val);
                                 self.apply_exp_pedal(0, pct);
                                 out.handled = true;
                                 out.need_ui_redraw = true;
                             }
                             12 => {
-                                let pct = ((val as u16) * 100 / 127) as u8;
+                                let pct = crate::midi::cc_percent(val);
                                 self.apply_exp_pedal(1, pct);
                                 out.handled = true;
                                 out.need_ui_redraw = true;
@@ -3970,7 +4097,7 @@ impl FwNode {
                                 out.need_ui_redraw = true;
                             }
                             63 | 66 | 67 => {
-                                self.looper.level_pct = ((val as u16) * 100 / 127).min(100) as u8;
+                                self.looper.level_pct = crate::midi::cc_percent(val).min(100);
                                 out.handled = true;
                                 out.need_ui_redraw = true;
                             }
@@ -4028,7 +4155,7 @@ impl FwNode {
                                 out.need_ui_redraw = true;
                             }
                             96 => {
-                                self.drum.volume = ((val as u16) * 100 / 127) as u8;
+                                self.drum.volume = crate::midi::cc_percent(val);
                                 out.handled = true;
                                 out.need_ui_redraw = true;
                             }
@@ -4067,14 +4194,11 @@ impl FwNode {
             .copy_from_slice(&PRESET_SCHEMA_V9.to_le_bytes());
         self.active_preset[PRESET_BPM_OFFSET..PRESET_BPM_OFFSET + 2]
             .copy_from_slice(&self.dsp.tempo_bpm.to_le_bytes());
-        let preset_copy = self.active_preset;
-        self.bank_presets_mut()[slot as usize] = preset_copy;
+        self.cache_active_sound();
         let ctrl_copy = self.ctrl_map;
         self.bank_ctrl_maps_mut()[slot as usize] = ctrl_copy;
         let midi_copy = self.midi_cfg;
         self.bank_midi_cfgs_mut()[slot as usize] = midi_copy;
-        let scenes_copy = self.active_scenes;
-        self.bank_scenes_mut()[slot as usize] = scenes_copy;
     }
 
     fn find_slot_by_category(&self, cat: usize) -> Option<usize> {
@@ -4600,6 +4724,10 @@ impl FwNode {
     }
 
     pub fn apply_import_record_body(&mut self, cmd: u32, body: &[u8]) -> bool {
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 {
+            return false;
+        }
         if body.len() < 28 {
             return false;
         }
@@ -4726,6 +4854,12 @@ impl FwNode {
     where
         F: FnMut(&[u8]),
     {
+        // No GP-150 flash, update or bootloader commands on the GP-180.
+        #[cfg(feature = "gp180-board")]
+        if self.device == crate::Device::Gp180 {
+            emit_ack(tag, false, &mut emit_sysex);
+            return;
+        }
         self.midi_rx_packets = self.midi_rx_packets.wrapping_add(1);
         let _ = self
             .spi_tx_ring
@@ -4880,27 +5014,7 @@ impl FwNode {
                 emit_ack(tag, true, &mut emit_sysex);
             }
             CMD_SLOTS_CAB | CMD_SLOTS_NAM | CMD_SLOTS_ALT => {
-                let tag_hdr = match cmd {
-                    CMD_SLOTS_CAB => 0x1042u16,
-                    CMD_SLOTS_NAM => 0x1052u16,
-                    _ => 0x1092u16,
-                };
-                let mut reply = [0u8; 4 + LIB_SLOTS * 20];
-                let reply_len = reply.len() as u16;
-                reply[0..2].copy_from_slice(&tag_hdr.to_le_bytes());
-                reply[2..4].copy_from_slice(&reply_len.to_le_bytes());
-                let table = match cmd {
-                    CMD_SLOTS_CAB => self.cab_slots_ref(),
-                    CMD_SLOTS_NAM => self.nam_slots_ref(),
-                    _ => self.alt_slots_ref(),
-                };
-                for (i, entry) in table.iter().enumerate() {
-                    let off = 4 + i * 20;
-                    reply[off..off + 2].copy_from_slice(&(i as u16).to_le_bytes());
-                    reply[off + 2..off + 4]
-                        .copy_from_slice(&(u16::from(entry.occupied)).to_le_bytes());
-                    reply[off + 4..off + 20].copy_from_slice(&entry.name);
-                }
+                let reply = self.slot_summary(cmd);
                 self.emit_packet(3, cmd, &reply, tag, &mut emit_sysex);
             }
             CMD_UPLOAD_CAB | CMD_UPLOAD_NAM | CMD_UPLOAD_ALT if body.len() >= 28 => {
@@ -5560,25 +5674,7 @@ impl FwNode {
                         }
                     }
                 }
-                let mut reply = [0u8; SLOT_NAMES_WIRE_LEN];
-                let mut nam_mask = 0u16;
-                let mut cab_mask = 0u16;
-                for i in 0..NAM_BANK {
-                    if self.nam_slots_ref()[i].occupied {
-                        nam_mask |= 1u16 << i;
-                    }
-                    let off = 4 + i * SLOT_LONG_NAME_LEN;
-                    reply[off..off + SLOT_LONG_NAME_LEN].copy_from_slice(&self.nam_long_names_ref()[i]);
-                }
-                for i in 0..CAB_IR_BANK {
-                    if self.cab_slots_ref()[i].occupied {
-                        cab_mask |= 1u16 << i;
-                    }
-                    let off = 4 + NAM_BANK * SLOT_LONG_NAME_LEN + i * SLOT_LONG_NAME_LEN;
-                    reply[off..off + SLOT_LONG_NAME_LEN].copy_from_slice(&self.cab_long_names_ref()[i]);
-                }
-                reply[0..2].copy_from_slice(&nam_mask.to_le_bytes());
-                reply[2..4].copy_from_slice(&cab_mask.to_le_bytes());
+                let reply = self.slot_names();
                 self.emit_packet(3, CMD_CUSTOM_SLOT_NAMES, &reply, tag, &mut emit_sysex);
             }
             CMD_SUITE_FW_HEAD => {
@@ -5710,28 +5806,10 @@ impl FwNode {
             self.save_active_to_bank();
         }
         let idx = slot as usize;
-        let loaded = self.bank_presets_mut()[idx];
-        let loaded_ctrl_map = self.bank_ctrl_maps_mut()[idx];
-        let loaded_midi_cfg = self.bank_midi_cfgs_mut()[idx];
-        let loaded_scenes = self.bank_scenes_mut()[idx];
-        self.active_preset = loaded;
-        self.ctrl_map = loaded_ctrl_map;
-        self.midi_cfg = loaded_midi_cfg;
-        self.active_scenes = loaded_scenes;
-        self.active_slot = slot;
+        self.ctrl_map = self.bank_ctrl_maps_mut()[idx];
+        self.midi_cfg = self.bank_midi_cfgs_mut()[idx];
         self.exp1_b_active = false;
-        self.active_preset[4..6].copy_from_slice(&slot.to_le_bytes());
-        self.dsp.clear_fx_states();
-        self.sync_dsp_from_active();
-        if self.active_scenes.active_scene > 0 {
-            let act = self.active_scenes.active_scene;
-            let _ = self.select_scene(act);
-        }
-        if !self.defer_nam_prewarm && self.dsp.preset_uses_nam() && self.dsp.nam.loaded && !self.dsp.nam.prewarmed {
-            self.dsp.nam.prewarm_a2_lite();
-        }
-        self.dsp.ensure_ir_partitions_ready();
-        self.mark_preset_saved();
+        self.activate_cached_sound(slot, true);
     }
 
     #[inline(never)]
@@ -5811,11 +5889,69 @@ impl FwNode {
         }
     }
 
+    pub(crate) fn slot_summary(&self, cmd: u32) -> [u8; 4 + LIB_SLOTS * 20] {
+        let tag_hdr = match cmd {
+            CMD_SLOTS_CAB => 0x1042u16,
+            CMD_SLOTS_NAM => 0x1052u16,
+            _ => 0x1092u16,
+        };
+        let mut reply = [0u8; 4 + LIB_SLOTS * 20];
+        let reply_len = reply.len() as u16;
+        reply[0..2].copy_from_slice(&tag_hdr.to_le_bytes());
+        reply[2..4].copy_from_slice(&reply_len.to_le_bytes());
+        let table = match cmd {
+            CMD_SLOTS_CAB => self.cab_slots_ref(),
+            CMD_SLOTS_NAM => self.nam_slots_ref(),
+            _ => self.alt_slots_ref(),
+        };
+        for (i, entry) in table.iter().enumerate() {
+            let off = 4 + i * 20;
+            reply[off..off + 2].copy_from_slice(&(i as u16).to_le_bytes());
+            reply[off + 2..off + 4]
+                .copy_from_slice(&(u16::from(entry.occupied)).to_le_bytes());
+            reply[off + 4..off + 20].copy_from_slice(&entry.name);
+        }
+        reply
+    }
+
+    pub(crate) fn slot_names(&self) -> [u8; SLOT_NAMES_WIRE_LEN] {
+        let mut reply = [0u8; SLOT_NAMES_WIRE_LEN];
+        let mut nam_mask = 0u16;
+        let mut cab_mask = 0u16;
+        for i in 0..NAM_BANK {
+            if self.nam_slots_ref()[i].occupied {
+                nam_mask |= 1u16 << i;
+            }
+            let off = 4 + i * SLOT_LONG_NAME_LEN;
+            reply[off..off + SLOT_LONG_NAME_LEN].copy_from_slice(&self.nam_long_names_ref()[i]);
+        }
+        for i in 0..CAB_IR_BANK {
+            if self.cab_slots_ref()[i].occupied {
+                cab_mask |= 1u16 << i;
+            }
+            let off = 4 + NAM_BANK * SLOT_LONG_NAME_LEN + i * SLOT_LONG_NAME_LEN;
+            reply[off..off + SLOT_LONG_NAME_LEN].copy_from_slice(&self.cab_long_names_ref()[i]);
+        }
+        reply[0..2].copy_from_slice(&nam_mask.to_le_bytes());
+        reply[2..4].copy_from_slice(&cab_mask.to_le_bytes());
+        reply
+    }
+
     #[inline(never)]
     fn handle_user_fx_cmd<F>(&mut self, body: &[u8], tag: u8, emit_sysex: &mut F)
     where
         F: FnMut(&[u8]),
     {
+        let mut sent = false;
+        self.user_fx_reply(body, |reply| {
+            sent = FwSysExReceiver::reply(3, CMD_CUSTOM_USER_FX, reply, tag, &mut *emit_sysex);
+        });
+        if sent {
+            self.midi_tx_packets = self.midi_tx_packets.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn user_fx_reply(&mut self, body: &[u8], mut send: impl FnMut(&[u8])) {
         let sub = body.first().copied().unwrap_or(0);
         let slot = (body.get(1).copied().unwrap_or(0) as usize).min(crate::USER_FX_SLOTS - 1);
         match sub {
@@ -5830,7 +5966,7 @@ impl FwNode {
                     let off = i * crate::UserFxSlotSummary::WIRE_LEN;
                     sum.encode(&mut reply[off..off + crate::UserFxSlotSummary::WIRE_LEN]);
                 }
-                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+                send(&reply);
             }
             1 => {
                 let mut reply =
@@ -5850,7 +5986,7 @@ impl FwNode {
                         }
                     }
                 }
-                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+                send(&reply);
             }
             2 if body.len() >= 3 => {
                 let new_cat = crate::user_fx_cat_normalize(body[2]);
@@ -5874,7 +6010,7 @@ impl FwNode {
                     .map(|b| b.slots[slot].summary(slot as u8))
                     .unwrap_or_else(|| crate::UserFxSlotSummary::empty(slot as u8));
                 sum.encode(&mut reply);
-                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+                send(&reply);
             }
             3 => {
                 if let Some(b) = self.dsp.user_fx_bank_mut() {
@@ -5891,7 +6027,7 @@ impl FwNode {
                 self.dirty_user_fx_mask &= !(1u8 << slot);
                 let mut reply = [0u8; crate::UserFxSlotSummary::WIRE_LEN];
                 crate::UserFxSlotSummary::empty(slot as u8).encode(&mut reply);
-                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+                send(&reply);
             }
             4 if body.len() >= 3 => {
                 let chain_slot = (body[2] as usize).min(BLOCK_COUNT - 1);
@@ -5921,7 +6057,7 @@ impl FwNode {
                     .map(|b| b.slots[slot].summary(slot as u8))
                     .unwrap_or_else(|| crate::UserFxSlotSummary::empty(slot as u8));
                 sum.encode(&mut reply);
-                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+                send(&reply);
             }
             _ => {
                 let mut reply = [0u8; crate::UserFxSlotSummary::WIRE_LEN];
@@ -5931,7 +6067,7 @@ impl FwNode {
                     .map(|b| b.slots[slot].summary(slot as u8))
                     .unwrap_or_else(|| crate::UserFxSlotSummary::empty(slot as u8));
                 sum.encode(&mut reply);
-                self.emit_packet(3, CMD_CUSTOM_USER_FX, &reply, tag, emit_sysex);
+                send(&reply);
             }
         }
     }
@@ -6105,9 +6241,40 @@ impl FwNode {
     where
         F: FnMut(&[u8]),
     {
+        if FwSysExReceiver::reply(sub, cmd, body, tag, emit_sysex) {
+            self.midi_tx_packets = self.midi_tx_packets.wrapping_add(1);
+        }
+    }
+}
+
+/// Decodes GP-150 nibble-encoded SysEx chunks and dispatches complete packets to `FwNode`.
+pub struct FwSysExReceiver {
+    buf: [u8; 16_384],
+    expected_total: usize,
+    received: usize,
+    active_tag: u8,
+}
+
+impl Default for FwSysExReceiver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FwSysExReceiver {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; 16_384],
+            expected_total: 0,
+            received: 0,
+            active_tag: 0,
+        }
+    }
+
+    pub(crate) fn reply(sub: u8, cmd: u32, body: &[u8], tag: u8, emit_sysex: &mut impl FnMut(&[u8])) -> bool {
         // Max reply payload here is preset reply (1472 + 8 = 1480 bytes).
         if 8 + body.len() > 1600 {
-            return;
+            return false;
         }
         let declared_len = (4 + body.len()) as u16;
         let mut msg = [0u8; 1608];
@@ -6147,32 +6314,7 @@ impl FwNode {
             syx[syx_len - 1] = 0xF7;
             emit_sysex(&syx[..syx_len]);
         }
-        self.midi_tx_packets = self.midi_tx_packets.wrapping_add(1);
-    }
-}
-
-/// Decodes GP-150 nibble-encoded SysEx chunks and dispatches complete packets to `FwNode`.
-pub struct FwSysExReceiver {
-    buf: [u8; 16_384],
-    expected_total: usize,
-    received: usize,
-    active_tag: u8,
-}
-
-impl Default for FwSysExReceiver {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FwSysExReceiver {
-    pub const fn new() -> Self {
-        Self {
-            buf: [0u8; 16_384],
-            expected_total: 0,
-            received: 0,
-            active_tag: 0,
-        }
+        true
     }
 
     /// Returns `true` when a raw SysEx frame triggers a preset load or heavy NAM/IR transition
@@ -6302,11 +6444,29 @@ impl FwSysExReceiver {
     where
         F: FnMut(&[u8]),
     {
+        #[cfg(feature = "gp180-board")]
+        if node.device == crate::Device::Gp180 {
+            return Err("GP-150 SysEx not supported on GP-180");
+        }
         if sysex.len() < 6 || sysex[0] != 0xF0 || sysex[sysex.len() - 1] != 0xF7 {
             return Err("invalid SysEx delimiters");
         }
         if sysex[1] != 0x7F {
             return self.process_htfw_sysex(node, sysex, &mut emit_sysex);
+        }
+        if let Some((sub, cmd, body, tag)) = self.decode_frame(sysex, &mut emit_sysex, false)? {
+            node.handle_command(sub, cmd, body, tag, emit_sysex);
+        }
+        Ok(())
+    }
+
+    /// Standard Suite framing only. Each board dispatches its own command set.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn decode_frame<'a>(
+        &'a mut self, sysex: &[u8], mut emit_sysex: impl FnMut(&[u8]), strict: bool,
+    ) -> Result<Option<(u8, u32, &'a [u8], u8)>, &'static str> {
+        if !sysex.starts_with(&[0xF0, 0x7F]) || sysex.last() != Some(&0xF7) {
+            return Err("invalid Suite frame");
         }
         if sysex.len() < 10 {
             return Err("short GP-150 SysEx packet");
@@ -6326,10 +6486,10 @@ impl FwSysExReceiver {
                 syn_ack[2] = crc8(&syn_ack[3..9]) & 0x7F;
                 emit_sysex(&syn_ack);
             }
-            return Ok(());
+            return Ok(None);
         }
         if (sysex.len() & 1) != 0 {
-            return Err("SysEx nibble payload length must be odd");
+            return Err("SysEx nibble payload length must be even");
         }
         let nibs = &sysex[9..sysex.len() - 1];
         let payload_len = nibs.len() / 2;
@@ -6357,13 +6517,22 @@ impl FwSysExReceiver {
         self.received += payload_len;
 
         if self.received < self.expected_total {
-            return Ok(());
+            return Ok(None);
         }
 
         let completed = &self.buf[..self.expected_total];
+        if strict {
+            // A repeated final frame cannot publish the same NOR write twice.
+            self.expected_total = 0;
+            self.received = 0;
+        }
         let flags = completed[0];
         let expected_crc = completed[1];
         let inner = &completed[4..];
+        if strict && (flags != 1 || u16::from_le_bytes([completed[2], completed[3]]) as usize != inner.len()) {
+            emit_ack(tag, false, &mut emit_sysex);
+            return Err("invalid Suite header");
+        }
         if (flags & 1) != 0 && crc8(inner) != expected_crc {
             emit_ack(tag, false, &mut emit_sysex);
             return Err("SysEx inner CRC8 mismatch");
@@ -6374,8 +6543,7 @@ impl FwSysExReceiver {
         }
         let sub = inner[0];
         let cmd = ((inner[1] as u32) << 16) | ((inner[3] as u32) << 8) | (inner[2] as u32);
-        node.handle_command(sub, cmd, &inner[4..], tag, emit_sysex);
-        Ok(())
+        Ok(Some((sub, cmd, &inner[4..], tag)))
     }
 
     fn process_htfw_sysex<F>(
@@ -6587,6 +6755,12 @@ impl ExpMenuDraft {
             node.apply_exp_pedal(0, exp1_pct);
             applied_pedal = true;
         }
+        // GP-180 shares jack 1 with MIDI IN. Changing the mux must not
+        // apply a fictitious heel position before the first conversion.
+        #[cfg(feature = "gp180-board")]
+        if node.device == crate::Device::Gp180 && node.exp2_raw > 4095 {
+            return (true, pins_changed, applied_pedal);
+        }
         if exp2_changed && node.global.ext_jack_mode == 1 && node.global.exp_source != 0 {
             node.apply_exp_pedal(2, exp2_pct);
             applied_pedal = true;
@@ -6773,7 +6947,7 @@ where
     emit_sysex(&syx);
 }
 
-fn emit_ack<F>(tag: u8, ok: bool, emit_sysex: &mut F)
+pub(crate) fn emit_ack<F>(tag: u8, ok: bool, emit_sysex: &mut F)
 where
     F: FnMut(&[u8]),
 {

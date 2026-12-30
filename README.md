@@ -15,6 +15,8 @@ Open-source bare-metal firmware, real-time guitar DSP engine, NAM A2-Lite / Whit
 
 </div>
 
+> **GP-180 experimental port** · [Build and test without a pedal](crates/opengp180-fw/README.md) · [Что изменилось и как управлять GP-180](docs/GP180.ru.md). Use the GP-180 target and packer for this board. The GP-150 update and recovery instructions below are specific to GP-150.
+
 ---
 
 | ![Home Rig View](docs/images/lcd_home.png) | ![Full-Screen Stomp Deck](docs/images/lcd_stomp.png) | ![2×3 Global Settings](docs/images/lcd_global.png) |

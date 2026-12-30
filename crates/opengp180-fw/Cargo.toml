@@ -1,0 +1,20 @@
+[package]
+name = "opengp180-fw"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+description = "GP-180 board entry point for the OpenGP150 firmware"
+
+# A separate firmware workspace keeps Cargo feature unification from ever
+# selecting GP-180 device behavior for the GP-150 release build.
+[workspace]
+
+[dependencies]
+opengp150-core = { path = "../opengp150-core", features = ["gp180-board"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false

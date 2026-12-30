@@ -6,6 +6,14 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
+#[cfg(gp180_board)]
+#[path = "../../opengp180-fw/src/usb_board.rs"]
+mod board;
+#[cfg(gp180_board)]
+use board::{DEVICE_DESCRIPTOR, STR_2_PROD, STR_4_CFG, STR_5_AUD, STR_6_MIDI};
+#[cfg(gp180_board)]
+pub use board::Cable;
+#[cfg(not(gp180_board))]
 use crate::clocks;
 use crate::hal::{dsb, mmio_modify32, mmio_read32, mmio_write32, nvic_enable_irq, spin_wait_mask32};
 use opengp150_core::uac2::{Uac2InScheduler, mix_playback_pairs, pack_uac2_in_packet, unpack_uac2_out_frames};
@@ -44,6 +52,7 @@ const DTD_MULTO_1: u32 = 1 << 10;
 const DTD_IOC: u32 = 1 << 15;
 
 // Verbatim GP-150 descriptors extracted from decompressed OCRAM2 (`0x20258b88..`)
+#[cfg(not(gp180_board))]
 static DEVICE_DESCRIPTOR: [u8; 18] = [
     0x12, 0x01, 0x00, 0x02, 0xEF, 0x02, 0x01, 0x40, 0xEF, 0x84, 0x86, 0x01, 0x01, 0x01, 0x01, 0x02,
     0x03, 0x01,
@@ -126,10 +135,14 @@ const fn utf16_desc<const N: usize>(ascii: &[u8]) -> [u8; N] {
 
 static STR_0_LANGID: [u8; 4] = [0x04, 0x03, 0x09, 0x04];
 static STR_1_MFR: [u8; 16] = utf16_desc(b"Valeton");
+#[cfg(not(gp180_board))]
 static STR_2_PROD: [u8; 14] = utf16_desc(b"GP-150");
 static STR_3_SER: [u8; 18] = utf16_desc(b"20241224");
+#[cfg(not(gp180_board))]
 static STR_4_CFG: [u8; 34] = utf16_desc(b"GP-150 HS Config");
+#[cfg(not(gp180_board))]
 static STR_5_AUD: [u8; 26] = utf16_desc(b"GP-150 Audio");
+#[cfg(not(gp180_board))]
 static STR_6_MIDI: [u8; 24] = utf16_desc(b"GP-150 MIDI");
 
 /// EHCI Device Queue Head (`dQH`, 64-byte slot).
@@ -256,6 +269,9 @@ static EP1_IN_ALT: AtomicU8 = AtomicU8::new(0);
 static EP1_OUT_ALT: AtomicU8 = AtomicU8::new(0);
 static EP1_IN_HEAD_IDX: AtomicU8 = AtomicU8::new(0);
 static EP1_OUT_HEAD_IDX: AtomicU8 = AtomicU8::new(0);
+#[cfg(gp180_board)]
+static UAC2_SAMPLE_RATE: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(gp180_board))]
 static UAC2_SAMPLE_RATE: AtomicU32 = AtomicU32::new(48_000);
 static UAC2_IN_PKTS: AtomicU32 = AtomicU32::new(0);
 static UAC2_OUT_PKTS: AtomicU32 = AtomicU32::new(0);
@@ -314,17 +330,32 @@ pub unsafe fn detach_bus() {
 /// Initializes USB1 3P0 regulator, UTMI PHY (`0x400D_9000`), EHCI device controller (`0x402E_0000`) & NVIC IRQ 113.
 pub unsafe fn init() {
     unsafe {
+        #[cfg(gp180_board)]
+        if !board::enable_phy() { return; }
+        #[cfg(not(gp180_board))]
         clocks::enable_usb1_phy_clock();
 
         // Enable USB 3.0V internal regulator (`PMU_REG_3P0` = 0x400D_8120 per `FUN_00006f44`).
         mmio_modify32(PMU_REG_3P0, |v| (v & !0x1F00) | 0x1701);
+
+        #[cfg(gp180_board)]
+        {
+            // The controller needs the UTMI clock to finish its own reset.
+            mmio_write32(USBPHY1_CTRL_CLR, 1 << 31);
+            mmio_write32(USBPHY1_CTRL_CLR, 1 << 30);
+            mmio_write32(USBPHY1_PWD, 0);
+            dsb();
+        }
 
         // Stop any active Run/Stop state before resetting USB_OTG1 controller (`USBCMD[RST]`) & check DCCPARAMS DEN >= 4 (`FUN_00024a60`).
         mmio_write32(USBINTR, 0);
         mmio_modify32(USBCMD, |v| v & !1);
         dsb();
         mmio_modify32(USBCMD, |v| v | (1 << 1));
-        spin_wait_mask32(USBCMD, 1 << 1, false, 200_000);
+        let reset_done = spin_wait_mask32(USBCMD, 1 << 1, false, 200_000);
+        if cfg!(gp180_board) && !reset_done {
+            return;
+        }
         if (mmio_read32(DCCPARAMS) & 0x1F) < 4 {
             return;
         }
@@ -339,12 +370,17 @@ pub unsafe fn init() {
         dsb();
         mmio_write32(USBPHY1_PWD, 0);
         mmio_write32(USBPHY1_CTRL_SET, (1 << 14) | (1 << 15)); // ENUTMILEVEL2 | ENUTMILEVEL3
+        #[cfg(gp180_board)]
+        mmio_write32(USBPHY1_CTRL_SET, (1 << 19) | (1 << 20)); // auto-clear CLKGATE / PHY_PWD
         let _ = USBPHY1_CTRL;
         // Disable USB charger detection on D+/D- (stock V1.1.1 @0x25e14: EN_B | CHK_CHRG_B).
         mmio_write32(0x400D_81B4, 0x0018_0000);
 
         // Device mode (`CM = 0b10`) + TripWire/SLOM (`FUN_00024a60`).
         mmio_modify32(USBMODE, |v| (v & !0x3) | 0x2);
+        // A GP-180 VBUS loss can strand an ACTIVE MIDI transfer descriptor.
+        #[cfg(gp180_board)]
+        { *DTD_EP3_IN.get_mut() = Dtd::ZERO; }
 
         let ep_list = EP_LIST.get_mut();
         ep_list.0 = [QueueHead::ZERO; 16];
@@ -749,6 +785,21 @@ pub fn uac2_pop_playback(left: &mut [f32], right: &mut [f32]) -> usize {
 pub fn uac2_pop_loop_return(left: &mut [f32], right: &mut [f32]) -> bool {
     let n = left.len().min(right.len());
     n != 0 && pop_playback(left, right, true) == n
+}
+
+/// Capture the same stream state for either board's audio interrupt.
+#[inline]
+pub fn loop_stream<'a>(
+    send: &'a mut opengp150_core::runtime::StereoBlock,
+    returns: Option<&'a opengp150_core::runtime::StereoBlock>,
+) -> opengp150_core::runtime::LoopStream<'a> {
+    opengp150_core::runtime::LoopStream {
+        epoch: uac2_audio_epoch(),
+        supported: uac2_loop_format_supported(),
+        open: uac2_stream_open(),
+        send,
+        returns,
+    }
 }
 
 pub fn uac2_loop_format_supported() -> bool {

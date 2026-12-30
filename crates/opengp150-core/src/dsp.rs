@@ -83,6 +83,11 @@ pub const FULL_SCALE_24_IN_32: f32 = 2_147_483_648.0;
 /// Glitch-free preset-switch fade-out / fade-in length in samples (`384` samples = 8.0 ms @ 48 kHz).
 pub const SWITCH_FADE_SAMPLES: u16 = 384;
 
+#[cfg(feature = "gp180-board")]
+mod gp180;
+#[cfg(feature = "gp180-board")]
+pub use gp180::NativeInsert;
+
 /// One stereo exchange at the first enabled USB FX Loop slot. Missing return means silence, not dry pass-through.
 pub struct UsbFxLoopBlock<'a> {
     send: &'a mut [[f32; crate::AUDIO_BLOCK_SAMPLES]; 2],
@@ -2743,10 +2748,16 @@ impl DspEngine {
         self.rebuild_ir_partitions();
     }
 
-    /// Clears transient filter, DC blocker, and delay/reverb tail state when switching presets.
-    pub fn clear_fx_states(&mut self) {
+    /// Discard ramps owned by the previous preset without clearing delay tails.
+    #[inline]
+    pub(crate) fn clear_param_smoothers(&mut self) {
         self.midi_smooth_active = [[false; crate::MAX_SLOT_PARAMS]; BLOCK_COUNT];
         self.midi_smooth_any = false;
+    }
+
+    /// Clears transient filter, DC blocker, and delay/reverb tail state when switching presets.
+    pub fn clear_fx_states(&mut self) {
+        self.clear_param_smoothers();
         self.comp_env_l.fill(0.0);
         self.comp_env_r.fill(0.0);
         self.comp_gain_smooth.fill(1.0);
@@ -2962,6 +2973,9 @@ impl DspEngine {
                 self.comp_sc_hp_r[s] = 0.0;
             }
             3 => {
+                #[cfg(feature = "gp180-board")]
+                let Some(nam_ord) = self.nam_instance(s) else { return };
+                #[cfg(not(feature = "gp180-board"))]
                 let nam_ord = (0..BLOCK_COUNT)
                     .filter_map(|pos| {
                         let si = (self.order[pos] as usize).min(BLOCK_COUNT - 1);
@@ -3270,6 +3284,19 @@ impl DspEngine {
         }
     }
 
+    /// The requested control value, even if the audio thread is still gliding
+    /// from the previous scene. Panel projections must not store an intermediate.
+    #[inline]
+    pub fn param_target(&self, slot: usize, param: usize) -> f32 {
+        let s = slot.min(BLOCK_COUNT - 1);
+        let p = param.min(crate::MAX_SLOT_PARAMS - 1);
+        if self.midi_smooth_active[s][p] {
+            self.midi_smooth_target[s][p]
+        } else {
+            self.slots[s].params[p]
+        }
+    }
+
     /// Queues a zip-free parameter target update (continuous params glide via one-pole smoother;
     /// discrete switches snap immediately).
     #[inline]
@@ -3324,7 +3351,23 @@ impl DspEngine {
         &mut self,
         left: &mut [f32],
         right: &mut [f32],
+        usb_loop: Option<&mut UsbFxLoopBlock<'_>>,
+    ) {
+        self.process_stereo_block_with_insert(
+            left, right, usb_loop,
+            #[cfg(feature = "gp180-board")]
+            None,
+        );
+    }
+
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.itcm_dsp"))]
+    pub(crate) fn process_stereo_block_with_insert(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
         mut usb_loop: Option<&mut UsbFxLoopBlock<'_>>,
+        #[cfg(feature = "gp180-board")]
+        mut native: Option<NativeInsert<'_>>,
     ) {
         self.step_midi_param_smoothers();
         let n = left.len().min(right.len()).min(64);
@@ -3388,6 +3431,7 @@ impl DspEngine {
 
         if !self.global_bypass {
             let mut is_stereo = left[..n] != right[..n];
+            #[cfg(not(feature = "gp180-board"))]
             let mut nam_bank = 0usize;
             let mut mod_bank = 0usize;
             let mut amp_bank = 0usize;
@@ -3441,7 +3485,10 @@ impl DspEngine {
                             }
                         }
                     } else if cat == 3 {
-                        nam_bank += 1;
+                        #[cfg(not(feature = "gp180-board"))]
+                        {
+                            nam_bank += 1;
+                        }
                     } else if cat == 4 {
                         amp_bank += 1;
                     } else if cat == 8 {
@@ -3510,8 +3557,22 @@ impl DspEngine {
                     }
                     3 => {
                         let t0 = dwt_cyccnt_inline();
-                        let inst = nam_bank.min(1);
-                        nam_bank += 1;
+                        #[cfg(not(feature = "gp180-board"))]
+                        let inst = {
+                            let inst = nam_bank.min(1);
+                            nam_bank += 1;
+                            inst
+                        };
+                        #[cfg(feature = "gp180-board")]
+                        let Some(inst) = self.nam_instance(slot_idx) else { continue };
+                        #[cfg(feature = "gp180-board")]
+                        if let Some(insert) = native.as_mut()
+                            && insert.slot == slot_idx && model == 0
+                        {
+                            (insert.process)(left, right, eff_route);
+                            blk_nam = blk_nam.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
+                            continue;
+                        }
                         self.run_nam_block(slot_idx, inst, left, right, &slot.params, eff_route);
                         blk_nam = blk_nam.saturating_add(dwt_cyccnt_inline().wrapping_sub(t0));
                     }
@@ -4731,6 +4792,14 @@ impl DspEngine {
             self.amp_mix_blend_smooth = blend_tgt;
         }
         self.amp_mix_nam_guarded = false;
+        #[cfg(feature = "gp180-board")]
+        if src_a >= 8 || src_b >= 8 {
+            let [busy_a, busy_b] = self.serial_nam_busy();
+            if (src_a >= 8 && busy_a) || (src_b >= 8 && busy_b) {
+                self.amp_mix_nam_guarded = true;
+                return (0, 0);
+            }
+        }
 
         let mut path_a = [0.0f32; 64];
         let mut path_b = [0.0f32; 64];

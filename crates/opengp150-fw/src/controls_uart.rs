@@ -307,17 +307,21 @@ pub unsafe fn lpuart_init(base: usize, irq: u8, baud_hz: u32, src_clk_hz: u32) -
     true
 }
 
-/// Initializes LPUART1 (`0x4018_4000`) at 31,250 bps (MIDI) and LPUART5 (`0x4019_4000`) at 115,200 bps (`FUN_00025f48`).
+/// Enable MIDI after the board has routed and clocked LPUART1.
+pub unsafe fn init_midi_uart() -> bool {
+    unsafe { lpuart_init(LPUART1_BASE, 20, 31_250, lpuart_clock_hz()) }
+}
+
+/// Enable the PMU transport independently of the switchable TRS MIDI jack.
+pub unsafe fn init_pmu_uart() -> bool {
+    let ready = unsafe { lpuart_init(LPUART5_BASE, 24, 115_200, lpuart_clock_hz()) };
+    PMU_UART_READY.store(ready, Ordering::Release);
+    ready
+}
+
+/// Initializes LPUART1 (31,250 bps MIDI) and LPUART5 (115,200 bps PMU).
 pub unsafe fn init_uarts() -> (bool, bool) {
-    unsafe {
-        let clk_hz = lpuart_clock_hz();
-        let u1 = lpuart_init(LPUART1_BASE, 20, 31_250, clk_hz);
-        let u5 = lpuart_init(LPUART5_BASE, 24, 115_200, clk_hz);
-        if u5 {
-            PMU_UART_READY.store(true, Ordering::Release);
-        }
-        (u1, u5)
-    }
+    unsafe { (init_midi_uart(), init_pmu_uart()) }
 }
 
 static PMU_UART_READY: AtomicBool = AtomicBool::new(false);

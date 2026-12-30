@@ -12,6 +12,7 @@ use opengp150_core::{
     CMD_CUSTOM_LCD_LAYOUT, CMD_CUSTOM_SCENE_SYNC, CustomLcdLayout, SceneSyncEvent,
 };
 
+use opengp150_core::midi::PresetMidiConfig;
 use crate::ble::BleMidiTransport;
 use crate::firmware::FirmwarePackage;
 use crate::model::{Preset, SlotEntry, create_import_record, parse_slot_entries};
@@ -81,6 +82,100 @@ pub struct PortPair {
 pub fn looks_like_gp150(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     ["gp-1", "gp1", "opengp", "open gp", "valeton"].iter().any(|k| n.contains(k))
+}
+
+pub(crate) fn gp180_port(name: &str) -> bool {
+    name.to_ascii_lowercase().replace([' ', '-'], "").contains("gp180")
+}
+
+const GP180_FLASH_BLOCKED: &str = "GP-150 updates are disabled for GP-180. Use the GP-180 updater.";
+
+// Bulk shares a command number with GP-150 firmware upload. Keep only the
+// three user asset targets and require an ACK for each R5 USB fragment.
+fn gp180_asset_command(cmd: u32, payload: &[u8]) -> bool {
+    use opengp150_core::{CMD_CUSTOM_USER_FX, CMD_SLOTS_CAB, CMD_SLOTS_NAM};
+    match cmd {
+        CMD_CUSTOM_NAM_DIAG | CMD_SLOTS_CAB | CMD_SLOTS_NAM | CMD_CUSTOM_LCD_LAYOUT
+        | CMD_CUSTOM_USER_FX | CMD_CUSTOM_SLOT_NAMES => true,
+        CMD_CUSTOM_BULK_XFER => match payload {
+            [BULK_OP_START, kind, ..] if payload.len() == 12 => matches!(
+                BulkTarget::from_u8(*kind),
+                Some(BulkTarget::Nam | BulkTarget::CabIr | BulkTarget::UserFx)
+            ),
+            [BULK_OP_CHUNK, 1, ..] => (7..=102).contains(&payload.len()),
+            [BULK_OP_STATUS | BULK_OP_ABORT | BULK_OP_COMMIT] => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Both commands return FwNode::slot_summary's fixed 20-entry table. Only
+// expose the first NAM_BANK / CAB_IR_BANK entries as upload destinations.
+fn gp180_library_entries(kind: LibraryKind, raw: &[u8]) -> Result<Vec<SlotEntry>, String> {
+    let (count, tag) = match kind {
+        LibraryKind::Nam => (opengp150_core::NAM_BANK, 0x1052u16),
+        LibraryKind::CabIr => (opengp150_core::CAB_IR_BANK, 0x1042u16),
+        LibraryKind::Alt => return Err("Whitebox is unavailable on GP-180.".into()),
+    };
+    let mut entries = parse_slot_entries(raw)?;
+    if raw[..2] != tag.to_le_bytes() || raw[2..4] != (raw.len() as u16).to_le_bytes()
+        || entries.len() != 20 || entries.iter().enumerate().any(|(i, s)| s.index as usize != i)
+    {
+        return Err("Invalid GP-180 library slot table.".into());
+    }
+    entries.truncate(count);
+    Ok(entries)
+}
+
+// The shared desktop model still labels to_bytes() as V8, even though it
+// writes all 18 parameters per block. Preserve the current V9 wire layout.
+pub(crate) fn gp180_preset_bytes(preset: &Preset, slot: u16) -> [u8; opengp150_core::PRESET_LEN] {
+    use opengp150_core::{PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V9};
+    let mut bytes = preset.to_bytes();
+    bytes[4..6].copy_from_slice(&slot.to_le_bytes());
+    bytes[12..14].copy_from_slice(&0x1800u16.to_le_bytes());
+    bytes[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2].copy_from_slice(&PRESET_SCHEMA_V9.to_le_bytes());
+    bytes
+}
+
+fn gp180_check_slot(active: &Preset, expected: u16) -> Result<(), String> {
+    use opengp150_core::{PRESET_SLOT_MIN, PRESET_SLOT_MAX};
+    let slot = u16::from_le_bytes([active.raw[4], active.raw[5]]);
+    if active.device_id != 0x1800 || !(PRESET_SLOT_MIN..=PRESET_SLOT_MAX).contains(&slot) || slot != active.slot {
+        return Err("Invalid GP-180 active preset or slot. Reconnect before transfer.".into());
+    }
+    if slot != expected {
+        return Err(format!("GP-180 changed to P{slot:03}. Reselect P{expected:03} and try again."));
+    }
+    Ok(())
+}
+
+fn gp180_apply_payload(
+    preset: &Preset,
+    scenes: &PresetScenes,
+    active: &Preset,
+    expected: u16,
+    assignments: Option<(&PresetControlMap, &PresetMidiConfig)>,
+) -> Result<Vec<u8>, String> {
+    use opengp150_core::PRESET_LEN;
+    if !matches!(preset.device_id, 0x1500 | 0x1800) {
+        return Err("Expected a GP-150 or GP-180 preset.".into());
+    }
+    gp180_check_slot(active, expected)?;
+    let slot = active.slot;
+    let mut payload = vec![0; PRESET_LEN + PRESET_SCENES_WIRE_LEN];
+    payload[..PRESET_LEN].copy_from_slice(&gp180_preset_bytes(preset, slot));
+    scenes.encode(&mut payload[PRESET_LEN..]);
+    if let Some((controls, midi)) = assignments {
+        let mut ctrl_bytes = [0; PresetControlMap::WIRE_LEN];
+        let mut midi_bytes = [0; PresetMidiConfig::WIRE_LEN];
+        controls.encode(&mut ctrl_bytes);
+        midi.encode(&mut midi_bytes);
+        payload.extend_from_slice(&ctrl_bytes);
+        payload.extend_from_slice(&midi_bytes);
+    }
+    Ok(payload)
 }
 
 /// Normalizes CoreMIDI/ALSA/WinMM port names so that "GP-150 MIDI In" and "GP-150 MIDI Out" match.
@@ -238,7 +333,13 @@ fn send_sysex_frames_with_progress(
                     Duration::from_millis(4)
                 }
             } else {
-                Duration::from_micros(800)
+                // The R4 preset + scenes + MIDI maps span 19 USB frames.
+                // Leave time for the GP-180 main loop to drain multi-frame input.
+                if cmd == opengp150_core::CMD_GP180_APPLY_PRESET {
+                    Duration::from_millis(4)
+                } else {
+                    Duration::from_micros(800)
+                }
             });
         }
     }
@@ -270,6 +371,8 @@ pub struct Link {
     pub session_mode: Option<u8>,
     transport: LinkTransport,
     rx: Receiver<Result<RxEvent, String>>,
+    // The USB label alone never enables assignments or library writes.
+    gp180_revision: u8,
     next_tag: u8,
     last_rx_tag: Arc<AtomicU8>,
     pending_scene_syncs: Vec<SceneSyncEvent>,
@@ -397,6 +500,7 @@ impl Link {
         let mut link = Self {
             port_name,
             session_mode: None,
+            gp180_revision: 0,
             transport,
             rx,
             next_tag: 1,
@@ -528,6 +632,22 @@ impl Link {
         timeout: Duration,
         mut on_tx_progress: impl FnMut(usize, usize, bool),
     ) -> Result<Option<Packet>, String> {
+        let gp180 = gp180_port(&self.port_name);
+        let global_read = cmd == CMD_CUSTOM_GLOBAL && payload == [0];
+        let r5_command = self.gp180_revision >= 5 && sub == 3 && gp180_asset_command(cmd, payload);
+        let r4_command = self.gp180_revision >= 4 && sub == 3 && matches!(cmd,
+            CMD_CUSTOM_MIDI_STOMP | CMD_CUSTOM_MIDI_CC_MAP | CMD_CUSTOM_MIDI_DIAG
+            | CMD_CUSTOM_CTRL_MAP | opengp150_core::CMD_CUSTOM_SETLIST | CMD_CUSTOM_GLOBAL | CMD_CUSTOM_DRUM
+        );
+        if gp180 && !global_read && !r4_command && !r5_command && !matches!(cmd,
+            CMD_SESSION_OPEN | CMD_CUSTOM_INFO | CMD_CUSTOM_TELEMETRY | CMD_PRESET_READ
+            | CMD_PRESET_SAVE | CMD_PRESET_RENAME | CMD_FX_POWER | CMD_FX_SELECT | CMD_FX_PARAM
+            | CMD_CHAIN_ORDER | CMD_CUSTOM_SLOT_ROUTES | CMD_CUSTOM_SCENES | CMD_CUSTOM_PRESET_NAMES
+            | opengp150_core::CMD_GP180_APPLY_PRESET
+        ) {
+            return Err(format!("OpenGP180 does not support Suite command 0x{cmd:05x}."));
+        }
+        let wait_ack = wait_ack || (gp180 && !expect_reply);
         self.drain_rx_preserving_pushes();
         let tag = self.next_tag;
         self.next_tag = (self.next_tag % 127) + 1;
@@ -567,7 +687,9 @@ impl Link {
         };
         let mut got_ack = false;
         let mut next_retry_at = start + retry_interval;
-        let mut retries_left = if ble && raw_frames.len() > 4 { 1u8 } else { 2u8 };
+        // Never replay a potentially committed flash write after a lost ACK.
+        let no_retry = gp180 && (!expect_reply || ((r4_command || r5_command) && payload.first() != Some(&0)));
+        let mut retries_left = if no_retry { 0 } else if ble && raw_frames.len() > 4 { 1u8 } else { 2u8 };
         while Instant::now() < deadline {
             if crate::ble::is_shutting_down() {
                 return Err("transport shutting down".to_string());
@@ -600,7 +722,7 @@ impl Link {
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     if (expect_reply && pkt.cmd == cmd)
-                        || (!expect_reply && wait_ack && pkt.cmd == cmd)
+                        || (!gp180 && !expect_reply && wait_ack && pkt.cmd == cmd)
                     {
                         if trace_midi {
                             eprintln!(
@@ -680,7 +802,8 @@ impl Link {
                 }
             }
         }
-        Err(format!("timed out waiting for GP-150 reply to 0x{cmd:05x}"))
+        let peer = if gp180 { self.port_name.as_str() } else { "GP-150" };
+        Err(format!("timed out waiting for {peer} reply to 0x{cmd:05x}"))
     }
 
     pub fn send_raw_midi(&mut self, msg: &[u8]) -> Result<(), String> {
@@ -688,6 +811,9 @@ impl Link {
     }
 
     pub fn send_bulk_fire_and_forget(&mut self, payload: &[u8]) -> Result<(), String> {
+        if gp180_port(&self.port_name) {
+            return Err("Bulk transfers are unavailable on OpenGP180.".into());
+        }
         let tag = self.next_tag;
         self.next_tag = (self.next_tag % 127) + 1;
         let raw_frames = frames(3, CMD_CUSTOM_BULK_XFER, payload, tag, FRAME_SIZE_DEFAULT)?;
@@ -728,6 +854,9 @@ impl Link {
     }
 
     pub fn send_htfw_frame(&mut self, sysex: &[u8]) -> Result<(), String> {
+        if gp180_port(&self.port_name) {
+            return Err(GP180_FLASH_BLOCKED.into());
+        }
         let trace_midi = std::env::var_os("OPENGP150_TRACE_MIDI").is_some();
         let mut last_err = "timed out waiting for HTFW ACK".to_string();
         for attempt in 0..=HTFW_MAX_RETRIES {
@@ -903,6 +1032,18 @@ impl TargetLink {
         }
     }
 
+    pub fn is_gp180(&self) -> bool {
+        gp180_port(self.label())
+    }
+
+    pub fn is_gp180_r4(&self) -> bool {
+        matches!(self, Self::Hardware(l) if l.gp180_revision >= 4)
+    }
+
+    pub fn is_gp180_r5(&self) -> bool {
+        matches!(self, Self::Hardware(l) if l.gp180_revision >= 5)
+    }
+
     pub fn is_virtual(&self) -> bool {
         matches!(self, Self::Virtual(_))
     }
@@ -997,6 +1138,39 @@ impl TargetLink {
         Preset::parse(&pkt.body)
     }
 
+    // Scene and assignment replies carry no slot number. Reject a changing edit
+    // buffer, including a footswitch press during a native file dialog.
+    pub fn gp180_snapshot(&mut self, expected: u16) -> Result<(Preset, PresetScenes, PresetControlMap, PresetMidiConfig), String> {
+        let current = self.read_preset(None)?;
+        gp180_check_slot(&current, expected)?;
+        let scenes = self.get_scenes()?;
+        let (controls, midi) = if self.is_gp180_r4() {
+            let controls = self.get_ctrl_map()?;
+            let (_, stomps) = self.get_stomp_config()?;
+            let (_, cc_maps) = self.get_cc_maps()?;
+            (controls, PresetMidiConfig { stomps, cc_maps })
+        } else {
+            (PresetControlMap::default(), PresetMidiConfig::defaults())
+        };
+        if self.read_preset(None)?.raw != current.raw {
+            return Err("GP-180 changed during transfer. Wait for edits to finish and retry.".into());
+        }
+        Ok((current, scenes, controls, midi))
+    }
+
+    /// Load the current edit buffer and its scenes in a single transaction.
+    /// The destination is always the pedal's active slot, never the source slot.
+    pub fn apply_gp180_preset(&mut self, expected: u16, preset: &Preset, payload: &crate::ogp_bundle::OgpSharePayload) -> Result<(), String> {
+        if !self.is_gp180() || self.is_ble() || self.session_mode() != Some(1) {
+            return Err("Connect OpenGP180 in PLAY over USB before importing.".into());
+        }
+        let active = self.read_preset(None)?;
+        let assignments = self.is_gp180_r4().then_some((&payload.ctrl_map, &payload.midi_cfg));
+        let payload = gp180_apply_payload(preset, &payload.scenes, &active, expected, assignments)?;
+        self.command(0, opengp150_core::CMD_GP180_APPLY_PRESET, &payload, false)?;
+        Ok(())
+    }
+
     pub fn save_preset(&mut self, slot: u16, name: &str) -> Result<(), String> {
         let req = build_preset_save(slot, name)?;
         self.command(0, CMD_PRESET_SAVE, &req, false)?;
@@ -1053,7 +1227,29 @@ impl TargetLink {
         let pkt = self
             .command(3, kind.read_cmd(), &req, true)?
             .ok_or_else(|| "missing library slot reply".to_string())?;
+        if self.is_gp180_r5() {
+            return gp180_library_entries(kind, &pkt.body);
+        }
         parse_slot_entries(&pkt.body)
+    }
+
+    pub fn clear_gp180_slot(&mut self, kind: LibraryKind, slot: u16) -> Result<(), String> {
+        if !self.is_gp180_r5() {
+            return Err("Library editing requires OpenGP180 R5 over USB.".into());
+        }
+        let id = match kind {
+            LibraryKind::Nam if (slot as usize) < opengp150_core::NAM_BANK => 0,
+            LibraryKind::CabIr if (slot as usize) < opengp150_core::CAB_IR_BANK => 1,
+            _ => return Err("Invalid GP-180 library slot.".into()),
+        };
+        let pkt = self.command(3, CMD_CUSTOM_SLOT_NAMES, &[2, id, slot as u8], true)?
+            .ok_or("Missing GP-180 library reply.")?;
+        if pkt.body.len() != opengp150_core::SLOT_NAMES_WIRE_LEN
+            || pkt.body[id as usize * 2 + slot as usize / 8] & (1 << (slot % 8)) != 0
+        {
+            return Err("GP-180 did not confirm the cleared slot.".into());
+        }
+        Ok(())
     }
 
     pub fn upload_library_slot(
@@ -1085,6 +1281,18 @@ impl TargetLink {
         let label = kind.label();
         on_progress(0.03, &format!("Preparing {label} '{name}' for {via} upload..."));
 
+        if self.is_gp180_r5() {
+            if kind == LibraryKind::CabIr && payload.starts_with(&opengp150_core::nam::OPNM_MAGIC) {
+                return Err("GP-180 requires a NAM slot for an OPNM model.".into());
+            }
+            let target = match kind {
+                LibraryKind::Nam => BulkTarget::Nam,
+                LibraryKind::CabIr => BulkTarget::CabIr,
+                LibraryKind::Alt => return Err("Whitebox is unavailable on GP-180.".into()),
+            };
+            self.bulk_transfer_with_progress(target, slot, &req, &mut on_progress)?;
+            return Ok(());
+        }
         // Use windowed ACKed bulk transfer on BLE (or when supported) to prevent silent packet drops & 92% hangs.
         if self.is_ble() {
             let bulk_target = match kind {
@@ -1162,6 +1370,21 @@ impl TargetLink {
         data: &[u8],
         on_progress: &mut impl FnMut(f32, &str),
     ) -> Result<BulkStatus, String> {
+        let r5 = self.is_gp180_r5();
+        if self.is_gp180() {
+            if !r5 || target == BulkTarget::OtaApp {
+                return Err("Use OpenGP180 R5 over USB for user assets only.".into());
+            }
+            let count = match target {
+                BulkTarget::Nam => opengp150_core::NAM_BANK,
+                BulkTarget::CabIr => opengp150_core::CAB_IR_BANK,
+                BulkTarget::UserFx => opengp150_core::USER_FX_SLOTS,
+                BulkTarget::OtaApp => return Err(GP180_FLASH_BLOCKED.into()),
+            };
+            if slot as usize >= count {
+                return Err("Invalid GP-180 asset slot.".into());
+            }
+        }
         let crc32 = crc32_ieee(data);
         let mut start_req = [0u8; 12];
         start_req[0] = BULK_OP_START;
@@ -1175,6 +1398,10 @@ impl TargetLink {
             return Err(st.error.message().to_string());
         }
 
+        if r5 && (st.state != BulkState::Receiving || st.target != target
+            || st.total_len as usize != data.len() || st.confirmed_offset as usize > data.len()) {
+            return Err("GP-180 rejected the upload request.".into());
+        }
         let via = if self.is_ble() {
             "BLE"
         } else if self.is_virtual() {
@@ -1183,7 +1410,9 @@ impl TargetLink {
             "USB"
         };
         const CHUNK_SIZE: usize = 96;
-        const WINDOW_CHUNKS: usize = 4;
+        // R5 reuses the upstream transfer format with a single-frame
+        // window so every fragment is confirmed before sending another.
+        let window_chunks = if r5 { 1 } else { 4 };
 
         let mut offset = (st.confirmed_offset as usize).min(data.len());
         if offset > 0 {
@@ -1199,9 +1428,9 @@ impl TargetLink {
             let mut cursor = win_start;
             let mut sent_in_win = 0usize;
             let mut last_chunk_payload = Vec::with_capacity(6 + CHUNK_SIZE);
-            while cursor < data.len() && sent_in_win < WINDOW_CHUNKS {
+            while cursor < data.len() && sent_in_win < window_chunks {
                 let end = (cursor + CHUNK_SIZE).min(data.len());
-                let is_win_end = end == data.len() || sent_in_win + 1 == WINDOW_CHUNKS;
+                let is_win_end = end == data.len() || sent_in_win + 1 == window_chunks;
                 last_chunk_payload.clear();
                 last_chunk_payload.push(BULK_OP_CHUNK);
                 last_chunk_payload.push(u8::from(is_win_end));
@@ -1243,6 +1472,11 @@ impl TargetLink {
                 let _ = self.bulk_cmd_reply(&[BULK_OP_ABORT], Duration::from_millis(800));
                 return Err(st.error.message().to_string());
             }
+            if r5 && (st.state != BulkState::Receiving || st.target != target || st.total_len as usize != data.len()
+                || st.confirmed_offset as usize > cursor)
+            {
+                return Err("GP-180 transfer status disagrees with the active upload.".into());
+            }
             let confirmed = (st.confirmed_offset as usize).min(data.len());
             if confirmed > win_start {
                 offset = confirmed;
@@ -1257,7 +1491,7 @@ impl TargetLink {
                 window_retries += 1;
                 if window_retries > 5 {
                     return Err(format!(
-                        "BLE chunk loss at {offset}/{} B after 5 retries — tap Retry to resume",
+                        "{via} chunk loss at {offset}/{} B after 5 retries — tap Retry to resume",
                         data.len()
                     ));
                 }
@@ -1269,6 +1503,30 @@ impl TargetLink {
         if st.state == BulkState::Error {
             return Err(st.error.message().to_string());
         }
+        if r5 {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(30) {
+                if st.target != target || st.total_len as usize != data.len()
+                    || st.confirmed_offset as usize != data.len() {
+                    return Err("GP-180 did not confirm the full asset.".into());
+                }
+                match st.state {
+                    BulkState::Done => {
+                        on_progress(1.0, "Saved to GP-180.");
+                        return Ok(st);
+                    }
+                    BulkState::Verifying | BulkState::Flashing => {
+                        on_progress(0.95, "Writing GP-180 asset...");
+                        std::thread::sleep(Duration::from_millis(40));
+                        st = self.bulk_cmd_reply(&[BULK_OP_STATUS], Duration::from_secs(3))?;
+                    }
+                    BulkState::Error => return Err(st.error.message().into()),
+                    _ => return Err("Unexpected GP-180 asset commit status.".into()),
+                }
+            }
+            return Err("Timed out waiting for GP-180 to finish writing the asset.".into());
+        }
+
         if matches!(st.state, BulkState::Done | BulkState::ReadyToReboot) {
             on_progress(1.0, "Committed & verified in flash.");
             return Ok(st);
@@ -1311,8 +1569,24 @@ impl TargetLink {
         let pkt = self
             .command(3, CMD_CUSTOM_INFO, &[], true)?
             .ok_or_else(|| "missing custom FW info reply".to_string())?;
-        CustomFwInfo::decode(&pkt.body)
-            .ok_or_else(|| "invalid CustomFwInfo reply (target may run stock firmware)".to_string())
+        let info = CustomFwInfo::decode(&pkt.body)
+            .ok_or_else(|| "invalid CustomFwInfo reply (target may run stock firmware)".to_string())?;
+        if let Self::Hardware(link) = self {
+            link.gp180_revision = if gp180_port(&link.port_name)
+                && !link.is_ble() && link.session_mode == Some(1)
+            {
+                if info.banner.starts_with(b"OpenGP180-FW-R5") {
+                    5
+                } else if info.banner.starts_with(b"OpenGP180-FW-R4") {
+                    4
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+        }
+        Ok(info)
     }
 
     pub fn custom_telemetry(&mut self) -> Result<CustomTelemetry, String> {
@@ -1444,7 +1718,7 @@ impl TargetLink {
         self.custom_exchange(CMD_CUSTOM_EXT_DIAG, &[], CustomExtDiag::decode)
     }
 
-    /// Reads 48-byte display names + occupied flags for all 10 NAM and 10 Cab IR slots.
+    /// Reads 48-byte display names + occupied flags for all NAM and Cab IR slots.
     pub fn read_slot_long_names(&mut self) -> Result<(Vec<(bool, String)>, Vec<(bool, String)>), String> {
         let pkt = self
             .command(3, CMD_CUSTOM_SLOT_NAMES, &[0], true)?
@@ -1470,7 +1744,7 @@ impl TargetLink {
         Ok((nam_out, cab_out))
     }
 
-    /// Writes a sanitized 48-byte display name for NAM (`kind=0`) or Cab IR (`kind=1`) slot `0..10`.
+    /// Writes a sanitized 48-byte display name for a zero-based NAM (`kind=0`) or Cab IR (`kind=1`) slot.
     pub fn write_slot_long_name(&mut self, kind: u8, slot: u8, name: &str) -> Result<(), String> {
         let mut buf = [0u8; 3 + opengp150_core::SLOT_LONG_NAME_LEN];
         buf[0] = 1;
@@ -1479,7 +1753,13 @@ impl TargetLink {
         let mut clean = [0u8; opengp150_core::SLOT_LONG_NAME_LEN];
         opengp150_core::sanitize_model_display_name(name.as_bytes(), &mut clean);
         buf[3..].copy_from_slice(&clean);
-        let _ = self.command(3, CMD_CUSTOM_SLOT_NAMES, &buf, true)?;
+        let pkt = self.command(3, CMD_CUSTOM_SLOT_NAMES, &buf, true)?;
+        if self.is_gp180_r5() {
+            let offset = 4 + (slot as usize + kind as usize * opengp150_core::NAM_BANK) * clean.len();
+            if pkt.as_ref().and_then(|p| p.body.get(offset..offset + clean.len())) != Some(&clean[..]) {
+                return Err("GP-180 did not confirm the new display name.".into());
+            }
+        }
         Ok(())
     }
 
@@ -1594,6 +1874,14 @@ impl TargetLink {
             if b.len() < 22 {
                 return Err(format!("short setlist reply ({} bytes)", b.len()));
             }
+            if self.is_gp180_r4() && (b[0] != li || b[4] != start || b[5] > 8
+                || b[3] as usize > opengp150_core::SETLIST_MAX_SONGS
+                || b[5] < b[3].saturating_sub(start).min(8)
+                || b.len() < 22 + b[5] as usize * opengp150_core::SongEntry::WIRE_LEN
+                || (chunk > 0 && (b[3] != sl.song_count || b[6..22] != sl.name)))
+            {
+                return Err("Incomplete or changing GP-180 setlist. Reload it.".into());
+            }
             if chunk == 0 {
                 sl.song_count = b[3].min(opengp150_core::SETLIST_MAX_SONGS as u8);
                 sl.name.copy_from_slice(&b[6..22]);
@@ -1637,7 +1925,16 @@ impl TargetLink {
             row[7..23].copy_from_slice(&s.name);
             let _ = self.command(3, opengp150_core::CMD_CUSTOM_SETLIST, &row, true)?;
         }
-        self.save_setlist(li)
+        self.save_setlist(li)?;
+        if self.is_gp180_r4() {
+            let stored = self.get_setlist(li)?;
+            if stored.name != sl.name || stored.song_count != sl.song_count
+                || stored.songs[..count] != sl.songs[..count]
+            {
+                return Err("GP-180 setlist readback did not match the upload.".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn select_setlist_song(&mut self, list_idx: u8, song_idx: u8) -> Result<(), String> {
@@ -1659,6 +1956,11 @@ impl TargetLink {
         let pkt = self
             .command(3, opengp150_core::CMD_CUSTOM_USER_FX, &[0], true)?
             .ok_or_else(|| "Missing User FX list reply".to_string())?;
+        if self.is_gp180_r5() && pkt.body.len() != opengp150_core::USER_FX_SLOTS
+            * opengp150_core::UserFxSlotSummary::WIRE_LEN
+        {
+            return Err("Incomplete GP-180 User FX list.".into());
+        }
         let mut out = Vec::with_capacity(opengp150_core::USER_FX_SLOTS);
         for i in 0..opengp150_core::USER_FX_SLOTS {
             let off = i * opengp150_core::UserFxSlotSummary::WIRE_LEN;
@@ -1701,6 +2003,9 @@ impl TargetLink {
                 params.push(p);
             }
         }
+        if self.is_gp180_r5() && (params.len() != pcnt || pkt.body[0] != slot) {
+            return Err("Invalid GP-180 User FX parameter data.".into());
+        }
         Ok((occ, cat, name, params))
     }
 
@@ -1712,6 +2017,9 @@ impl TargetLink {
     ) -> Result<(), String> {
         opengp150_core::UserFxHeader::validate_package(ogfx_bytes)
             .map_err(|e| format!("Invalid .ogfx package: {e}"))?;
+        if self.is_gp180() && slot as usize >= opengp150_core::USER_FX_SLOTS {
+            return Err("Invalid GP-180 User FX slot.".into());
+        }
         let s = slot.min((opengp150_core::USER_FX_SLOTS - 1) as u16);
         self.bulk_transfer_with_progress(BulkTarget::UserFx, s, ogfx_bytes, &mut on_progress)?;
         Ok(())
@@ -1988,6 +2296,9 @@ impl TargetLink {
     /// Reboots a connected physical `OpenGP150-FW` pedal into the stock USB Bootloader (`0x84EF:0x0187`)
     /// and waits for USB-MIDI to re-enumerate.
     pub fn reboot_to_bootloader(&mut self) -> Result<(), String> {
+        if self.is_gp180() {
+            return Err(GP180_FLASH_BLOCKED.into());
+        }
         if self.is_virtual() {
             let _ = self.command_mode2(
                 0x02,
@@ -2018,6 +2329,9 @@ impl TargetLink {
         bin_bytes: &[u8],
         mut on_progress: impl FnMut(f32, &str),
     ) -> Result<FwUpdateStatus, String> {
+        if self.is_gp180() {
+            return Err(GP180_FLASH_BLOCKED.into());
+        }
         let pkg = FirmwarePackage::parse(bin_bytes)?;
         let report = pkg.preflight();
         if !report.virtual_flash_allowed {
@@ -2460,4 +2774,107 @@ pub fn stream_htfw_package(
         actual_payload_bytes,
         crc16_modbus(&payload_crc_stream),
     ))
+}
+
+#[cfg(test)]
+mod gp180_tests {
+    use super::*;
+    use crate::model::effects_db;
+    use crate::ogp_bundle::{OGP_BUNDLE_VERSION, OgpBundle, OgpSharePayload};
+    use opengp150_core::{PRESET_LEN, PRESET_SCHEMA_OFFSET, PRESET_SCHEMA_V9, midi::PresetMidiConfig};
+
+    #[test]
+    fn r5_preserves_wire_format_but_hides_unused_slots() {
+        let mut raw = [0u8; 404];
+        raw[2..4].copy_from_slice(&404u16.to_le_bytes());
+        for (i, entry) in raw[4..].chunks_exact_mut(20).enumerate() {
+            entry[0] = i as u8;
+            entry[2] = 1;
+        }
+        for (kind, tag, count) in [(LibraryKind::CabIr, 0x1042u16, 10), (LibraryKind::Nam, 0x1052, 15)] {
+            raw[..2].copy_from_slice(&tag.to_le_bytes());
+            assert_eq!(gp180_library_entries(kind, &raw).unwrap().len(), count);
+            assert!(gp180_library_entries(kind, &raw[..384]).is_err());
+        }
+        assert!(gp180_library_entries(LibraryKind::CabIr, &raw).is_err());
+        assert!(gp180_library_entries(LibraryKind::Alt, &raw).is_err());
+    }
+
+    #[test]
+    fn r5_bulk_is_limited_to_acknowledged_assets() {
+        let allowed = |payload: &[u8]| gp180_asset_command(CMD_CUSTOM_BULK_XFER, payload);
+        for target in [BulkTarget::Nam, BulkTarget::CabIr, BulkTarget::UserFx, BulkTarget::OtaApp] {
+            let mut start = [0; 12];
+            start[0] = BULK_OP_START;
+            start[1] = target as u8;
+            assert_eq!(allowed(&start), target != BulkTarget::OtaApp);
+        }
+        assert!(!allowed(&[opengp150_core::BULK_OP_REBOOT]));
+        assert!(!allowed(&[BULK_OP_CHUNK, 0, 0, 0, 0, 0, 7]));
+        assert!(allowed(&[BULK_OP_CHUNK, 1, 0, 0, 0, 0, 7]));
+        assert!(!gp180_asset_command(CMD_CUSTOM_FACTORY_RESET, &[0]));
+        assert!(!gp180_asset_command(CMD_MODE2_FW_BLOCK, &[1]));
+    }
+
+    #[test]
+    fn gp180_ogp_and_share_code_preserve_v9_parameters_and_active_destination() {
+        let mut target = Preset::demo_default(effects_db());
+        target.device_id = 0x1800;
+        target.slot = 99;
+        target.raw = gp180_preset_bytes(&target, target.slot);
+        let mut preset = Preset::demo_default(effects_db());
+        for (i, module) in preset.modules.iter_mut().enumerate() {
+            module.params[15..18].copy_from_slice(&[i as f32 + 0.5, 9000., -6.25]);
+        }
+        // Schema V8 import normalizes invalid CAB IR resolution to 0. Use
+        // the valid 2048-tap setting so this tests an actual V8 to V9 round trip.
+        preset.modules[6].params[opengp150_core::CAB_IR_RES_PARAM_IDX] = 2.;
+        let mut scenes = PresetScenes::from_preset_bytes(&preset.to_bytes());
+        scenes.active_scene = 2;
+        for raw in [preset.to_bytes(), gp180_preset_bytes(&preset, 1)] {
+            let share = OgpSharePayload {
+                version: OGP_BUNDLE_VERSION,
+                preset: raw,
+                ctrl_map: PresetControlMap::default(),
+                midi_cfg: PresetMidiConfig::defaults(),
+                scenes,
+                scene_led_colors: GlobalSettings::defaults().scene_led_colors,
+            };
+            let code = share.encode_share_code();
+            let json = OgpBundle::from_payload(share).to_json();
+            for parsed in [
+                OgpSharePayload::decode_share_code(&code).unwrap(),
+                OgpBundle::from_json(&json).unwrap().payload,
+            ] {
+                let source = Preset::parse(&parsed.preset).unwrap();
+                assert!(gp180_apply_payload(&source, &parsed.scenes, &target, 1, None).is_err());
+                let bytes = gp180_apply_payload(&source, &parsed.scenes, &target, 99, None).unwrap();
+                assert_eq!(bytes.len(), 1128 + 580);
+                assert_eq!(&bytes[PRESET_SCHEMA_OFFSET..PRESET_SCHEMA_OFFSET + 2], &PRESET_SCHEMA_V9.to_le_bytes());
+                let readback = Preset::parse(&bytes[..PRESET_LEN]).unwrap();
+                assert_eq!((readback.slot, readback.device_id), (99, 0x1800));
+                for (after, before) in readback.modules.iter().zip(&preset.modules) {
+                    assert_eq!(after.params[15..18], before.params[15..18]);
+                }
+                assert_eq!(PresetScenes::decode(&bytes[PRESET_LEN..]), Some(scenes));
+                let mut midi = parsed.midi_cfg;
+                let mut ctrl = parsed.ctrl_map;
+                midi.stomps[2].trigger_num = 91;
+                ctrl.ctrl[2].target_slot = 5;
+                let maps = Some((&ctrl, &midi));
+                assert!(gp180_apply_payload(&source, &parsed.scenes, &target, 1, maps).is_err());
+                let full = gp180_apply_payload(&source, &parsed.scenes, &target, 99, maps).unwrap();
+                assert_eq!(full.len(), bytes.len() + PresetControlMap::WIRE_LEN + PresetMidiConfig::WIRE_LEN);
+                assert_eq!(full[..bytes.len()], bytes);
+                let (c, m) = full[bytes.len()..].split_at(PresetControlMap::WIRE_LEN);
+                assert_eq!(PresetControlMap::decode(c), Some(ctrl));
+                assert_eq!(PresetMidiConfig::decode(m), Some(midi));
+            }
+        }
+        target.raw[4] = 0;
+        assert!(gp180_apply_payload(&preset, &scenes, &target, 99, None).is_err());
+        assert!(gp180_port("OpenGP180 MIDI"));
+        assert!(gp180_port("Valeton GP-180"));
+        assert!(!gp180_port("OpenGP150 MIDI"));
+    }
 }

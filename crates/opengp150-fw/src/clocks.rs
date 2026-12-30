@@ -318,6 +318,15 @@ pub unsafe fn configure_clocks() {
     }
 }
 
+/// Publish a completed clock change to the audio and timing consumers.
+/// Call between blocks with interrupts masked, after CCM handshakes.
+#[inline(always)]
+pub(crate) fn publish_clock_step(new_cpu_hz: u32, new_ipg_hz: u32) {
+    CURRENT_CPU_HZ.store(new_cpu_hz, Ordering::Release);
+    CURRENT_IPG_HZ.store(new_ipg_hz, Ordering::Release);
+    CLOCK_STEP_EVENT.store(true, Ordering::Release);
+}
+
 #[inline(always)]
 pub fn current_cpu_hz() -> u32 {
     CURRENT_CPU_HZ.load(Ordering::Relaxed)
@@ -503,9 +512,7 @@ unsafe fn set_arm_clock_core(target_mhz: u16, lower_dcdc_now: bool) -> u32 {
 
         let new_cpu_hz = (mhz as u32) * 1_000_000;
         let new_ipg_hz = new_cpu_hz / (ipg_podf + 1);
-        CURRENT_CPU_HZ.store(new_cpu_hz, Ordering::Release);
-        CURRENT_IPG_HZ.store(new_ipg_hz, Ordering::Release);
-        CLOCK_STEP_EVENT.store(true, Ordering::Release);
+        publish_clock_step(new_cpu_hz, new_ipg_hz);
         // Keep GPT1 free-running microsecond prescaler calibrated if enabled.
         if (mmio_read32(GPT1_BASE) & 1) != 0 {
             mmio_write32(GPT1_BASE + 0x04, (new_ipg_hz / 1_000_000).saturating_sub(1));
@@ -928,6 +935,7 @@ unsafe fn prepare_and_reset_with_snvs_gpr0(
         dsb();
         isb();
 
+        #[cfg(not(gp180_board))]
         crate::flexspi::prepare_for_soc_reset();
 
         gpt_init_free_run(GPT1_BASE);

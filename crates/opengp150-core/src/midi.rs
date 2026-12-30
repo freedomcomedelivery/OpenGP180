@@ -7,6 +7,9 @@ use crate::{
     norm_to_param, param_to_norm,
 };
 
+#[cfg(feature = "gp180-board")]
+pub mod d5;
+
 pub const STOMP_SLOT_COUNT: usize = 12; // 0..2 = Onboard FS A/B, 2..12 = 10 Extra MIDI Stomps
 pub const STOMP_TARGET_COUNT: usize = 3; // Up to 3 simultaneous targets per stomp
 pub const MIDI_CC_MAP_COUNT: usize = 12; // Up to 12 assignable MIDI CC param maps per preset
@@ -57,6 +60,13 @@ pub enum MidiMessage {
 }
 
 impl MidiMessage {
+    /// Encode one short message. Only the first `len` bytes go on the wire.
+    #[inline]
+    pub const fn wire_bytes(self) -> ([u8; 3], u8) {
+        let (status, d1, d2) = self.raw_triplet();
+        ([status, d1, d2], 1 + data_len(status))
+    }
+
     /// Returns the 0-based channel (`0..15`) for channel messages, or `None` for real-time.
     #[inline]
     pub const fn channel(self) -> Option<u8> {
@@ -91,6 +101,22 @@ impl MidiMessage {
             Self::Stop => (0xFC, 0, 0),
         }
     }
+}
+
+/// Count data bytes for a status, excluding the status byte and variable SysEx.
+#[inline]
+pub(crate) const fn data_len(status: u8) -> u8 {
+    match status {
+        0xC0..=0xDF | 0xF1 | 0xF3 => 1,
+        0x80..=0xBF | 0xE0..=0xEF | 0xF2 => 2,
+        _ => 0,
+    }
+}
+
+/// Decode CC volume, gain or other 0..100 controls with firmware truncation.
+#[inline]
+pub const fn cc_percent(value: u8) -> u8 {
+    (value as u16 * 100 / 127) as u8
 }
 
 /// Stateful `no_std` MIDI byte parser supporting Running Status, System Real-Time interleaving,
@@ -129,6 +155,17 @@ impl MidiByteParser {
         self.in_sysex = false;
     }
 
+    /// Resynchronize when a BLE caller switches between raw byte delivery
+    /// and the legacy short-event API. Keep an unfinished data pair intact
+    /// only if the transport still has the same running status.
+    pub(crate) fn resume_channel(mut self, status: u8) -> Self {
+        if self.running_status != status {
+            self.reset();
+            self.feed_byte(status);
+        }
+        self
+    }
+
     /// Feeds one byte from a raw MIDI serial/USB/BLE byte stream.
     /// Real-Time messages (`0xF8..0xFF`) are decoded inline without disturbing Running Status or SysEx.
     pub fn feed_byte(&mut self, b: u8) -> Option<MidiMessage> {
@@ -161,20 +198,11 @@ impl MidiByteParser {
                 // System Common resets Running Status per MIDI 1.0 spec.
                 self.running_status = 0;
                 self.sys_common_status = b;
-                self.need = match b {
-                    0xF1 | 0xF3 => 1,
-                    0xF2 => 2,
-                    _ => 0,
-                };
             } else {
                 self.running_status = b;
                 self.sys_common_status = 0;
-                self.need = match b & 0xF0 {
-                    0xC0 | 0xD0 => 1,
-                    0x80 | 0x90 | 0xA0 | 0xB0 | 0xE0 => 2,
-                    _ => 0,
-                };
             }
+            self.need = data_len(b);
             return None;
         }
 
@@ -242,6 +270,58 @@ impl MidiByteParser {
             }
             _ => None,
         }
+    }
+}
+
+/// One decoded USB MIDI event. SysEx includes F0/F7 and borrows the caller's
+/// buffer, so a board can choose its own capacity without copying large frames.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MidiEvent<'a> {
+    Message(MidiMessage),
+    SysEx(&'a [u8]),
+}
+
+/// Feed bytes in order from one USB MIDI cable. BLE has its own transport
+/// framing and uses the same MidiByteParser after timestamp removal.
+#[derive(Default)]
+pub struct UsbMidiInput {
+    short: MidiByteParser,
+    len: usize,
+}
+
+impl UsbMidiInput {
+    pub const fn new() -> Self {
+        Self {
+            short: MidiByteParser::new(),
+            len: 0,
+        }
+    }
+
+    /// Keep using the same buffer for the duration of a frame. Real-time
+    /// events can interrupt any data pair or SysEx without consuming space.
+    pub fn feed<'a>(&mut self, b: u8, buf: &'a mut [u8]) -> Option<MidiEvent<'a>> {
+        if b == 0xF0 {
+            self.short.reset();
+            self.len = 0;
+            *buf.first_mut()? = b;
+            self.len = 1;
+            return None;
+        }
+        if self.len != 0 && b < 0xF8 {
+            if b == 0xF7 || b < 0x80 {
+                let i = core::mem::take(&mut self.len);
+                // Oversized SysEx is discarded. Only another F0 can reopen it.
+                *buf.get_mut(i)? = b;
+                if b == 0xF7 {
+                    return Some(MidiEvent::SysEx(&buf[..=i]));
+                }
+                self.len = i + 1;
+                return None;
+            }
+            // An intervening channel/system status aborts an unfinished frame.
+            self.len = 0;
+        }
+        self.short.feed_byte(b).map(MidiEvent::Message)
     }
 }
 
@@ -1174,3 +1254,6 @@ impl MidiRouter {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

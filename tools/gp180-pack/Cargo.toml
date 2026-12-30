@@ -1,0 +1,13 @@
+[package]
+name = "gp180-pack"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Offline GP-180 E2 ELF checker and single-application HTFW packer"
+publish = false
+
+# Keep the host tool out of the desktop and firmware workspaces.
+[workspace]
+
+[dependencies]
+opengp150-core = { path = "../../crates/opengp150-core", features = ["gp180-board"] }

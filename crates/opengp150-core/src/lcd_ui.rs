@@ -2,11 +2,28 @@
 // OpenGP150-Core — Shared no_std 320x240 RGB565 LCD UI renderer used by both bare-metal
 // ST7789V firmware (`opengp150-fw`) and the Desktop GP-150 Hardware Emulator (`--emulator`).
 
+#[cfg(feature = "gp180-board")]
+mod gp180;
+#[cfg(feature = "gp180-board")]
+pub use gp180::{Gp180Panel, render_gp180_board};
+
+#[inline]
+fn is_gp180(_sink: &impl LcdSink) -> bool {
+    #[cfg(feature = "gp180-board")]
+    return _sink.gp180_panel().is_some();
+    #[cfg(not(feature = "gp180-board"))]
+    false
+}
+
 pub const LCD_WIDTH: u16 = 320;
 pub const LCD_HEIGHT: u16 = 240;
 
 /// Hardware-agnostic 320x240 RGB565 display sink.
 pub trait LcdSink {
+    #[cfg(feature = "gp180-board")]
+    fn gp180_panel(&self) -> Option<Gp180Panel> {
+        None
+    }
     fn fill_solid(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, color: u16);
     fn draw_char(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16, scale: u8) {
         let s = scale.max(1) as u16;
@@ -50,10 +67,9 @@ pub const fn rgb565(r: u8, g: u8, b: u8) -> u16 {
     (((r as u16) & 0xF8) << 8) | (((g as u16) & 0xFC) << 3) | ((b as u16) >> 3)
 }
 
-/// Bounds-checked rectangle fill (`w`x`h` pixels at `(x, y)`).
-
+/// Five columns per printable ASCII glyph, least significant bit at the top.
 #[rustfmt::skip]
-static FONT_5X7: [[u8; 5]; 95] = [
+pub static FONT_5X7: [[u8; 5]; 95] = [
     [0x00, 0x00, 0x00, 0x00, 0x00], // ' '
     [0x00, 0x00, 0x5F, 0x00, 0x00], // '!'
     [0x00, 0x07, 0x00, 0x07, 0x00], // '"'
@@ -263,6 +279,13 @@ fn lcd_draw_bytes<S: LcdSink>(sink: &mut S, x: u16, y: u16, bytes: &[u8], fg: u1
     lcd_draw_aa_text(sink, x, y, bytes, fg, bg, scale);
 }
 
+/// Padded strings can shrink in pixels with proportional Inter. When reusing
+/// the row, clear its value up to (excluding) the next control or border.
+#[inline]
+fn clear_text_field<S: LcdSink>(sink: &mut S, x: u16, y: u16, end_x: u16, bg: u16, scale: u8) {
+    lcd_draw_rect(sink, x, y, end_x - x, aa_font_for_scale(scale).line_height as u16, bg);
+}
+
 /// Active on-device LCD page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiPage {
@@ -288,6 +311,8 @@ pub const GLOBAL_CATEGORY_COUNT: usize = 6;
 pub const GLOBAL_EQ_MENU_ITEMS: usize = 18;
 pub const QUICK_KNOB_MENU_ITEMS: usize = 12;
 pub const EXP_MENU_ITEMS: usize = 17;
+/// Jack 1, jack 2 (GP-150 toe calibration storage), then external EXP only.
+pub(crate) const GP180_EXP_ROWS: [usize; 9] = [1, 16, 7, 8, 9, 10, 11, 12, 14];
 pub const DRUM_MENU_ITEMS: usize = 6;
 pub const HELP_GUIDE_PAGES: u8 = 5;
 
@@ -744,6 +769,14 @@ fn find_cat_param(effect_ids: &[u32; 12], cats: &[usize], names: &[&str]) -> Opt
         }
     }
     None
+}
+
+fn slot_tag(gp180: bool, slot: usize, cat: usize) -> &'static [u8] {
+    if gp180 && slot == 10 && cat == 3 { b"SNP" } else { short_cat_tag(cat) }
+}
+
+fn param_label(gp180: bool, name: &str) -> &[u8] {
+    if gp180 && name == "Master" { b"Amp vol" } else { name.as_bytes() }
 }
 
 fn short_cat_tag(cat: usize) -> &'static [u8] {
@@ -1471,6 +1504,18 @@ fn format_u16_pad(val: u16, buf: &mut [u8], digits: usize) {
     }
 }
 
+fn format_preset_label(_gp180: bool, slot: u16, buf: &mut [u8]) {
+    #[cfg(feature = "gp180-board")]
+    if _gp180 {
+        let index = crate::normalize_preset_slot(slot) as u8 - 1;
+        let bank = index / 3 + 1;
+        let tens = if bank < 10 { b' ' } else { b'0' + bank / 10 };
+        buf[..4].copy_from_slice(&[tens, b'0' + bank % 10, b'A' + index % 3, b' ']);
+        return;
+    }
+    format_u16_pad(crate::normalize_preset_slot(slot), &mut buf[1..4], 3);
+}
+
 fn format_i32_right(val: i32, buf: &mut [u8]) {
     buf.fill(b' ');
     let neg = val < 0;
@@ -1667,6 +1712,8 @@ pub struct UiRenderCache {
     prev: Option<CachedUiState>,
     custom_widget_hashes: [u32; crate::CUSTOM_LCD_MAX_WIDGETS],
     custom_widget_valid: u16,
+    #[cfg(feature = "gp180-board")]
+    panel: Option<Gp180Panel>,
 }
 
 impl Default for UiRenderCache {
@@ -1681,6 +1728,8 @@ impl UiRenderCache {
             prev: None,
             custom_widget_hashes: [0; crate::CUSTOM_LCD_MAX_WIDGETS],
             custom_widget_valid: 0,
+            #[cfg(feature = "gp180-board")]
+            panel: None,
         }
     }
     pub fn invalidate(&mut self) {
@@ -2197,6 +2246,13 @@ fn fmt_pct_0_8(v: u8) -> [u8; 8] {
 /// differential updates so changing values never clears/flickers the screen or stalls audio ISR.
 #[allow(unused_unsafe)]
 pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, state: &LcdUiState<'_>, full_clear: bool) {
+    #[cfg(feature = "gp180-board")]
+    let (live, previous) = gp180::begin_frame(sink, cache, state.page);
+    #[cfg(feature = "gp180-board")]
+    let (gp180, native_snap) = (live.is_some(), live.is_some_and(|p| p.native_snap));
+    #[cfg(not(feature = "gp180-board"))]
+    let (gp180, native_snap) = (false, false);
+
     const BG: u16 = rgb565(8, 8, 10);            // #08080A Signal canvas obsidian
     const TOP_BG: u16 = rgb565(20, 21, 24);      // #141518 Matte header/chrome
     const CARD_BG: u16 = rgb565(28, 30, 34);     // #1C1E22 Card surface
@@ -2223,6 +2279,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         b"PRE", b"WAH", b"DST", b"NAM", b"AMP", b"NR ", b"CAB", b"EQ ", b"MOD", b"DLY", b"RVB",
         b"VOL", b"MIX", b"USB",
     ];
+    let block_name = |cat: usize, slot: usize| -> &[u8; 3] {
+        if gp180 && slot == 10 && cat == 3 { b"SNP" } else { BLOCK_NAMES[cat] }
+    };
     const BLOCK_COLORS: [u16; CATEGORY_COUNT] = [
         rgb565(232, 197, 71),  // PRE/Comp  #E8C547
         rgb565(232, 197, 71),  // WAH       #E8C547
@@ -2362,6 +2421,8 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             .map(|p| p.tuner_enabled != state.tuner_enabled)
             .unwrap_or(false);
         let custom_active = !state.tuner_enabled
+            && !(gp180 && state.page == UiPage::StompGig && state.stomp_help_open)
+            && !(native_snap && state.page == UiPage::BlockParams)
             && (state.page == UiPage::CustomMain
                 || (state.global.startup_view == crate::STARTUP_VIEW_CUSTOM
                     && matches!(state.page, UiPage::BlockParams | UiPage::StompGig)
@@ -2384,7 +2445,11 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             })
             .unwrap_or(false);
         let custom_layout_changed = prev_opt
-            .map(|p| custom_active && p.custom_lcd_hash != cur_snap.custom_lcd_hash)
+            .map(|p| {
+                let switchable = gp180 && matches!(state.page, UiPage::BlockParams | UiPage::StompGig);
+                ((custom_active || switchable) && p.custom_lcd_hash != cur_snap.custom_lcd_hash)
+                    || (switchable && p.global.startup_view != state.global.startup_view)
+            })
             .unwrap_or(false);
         let redraw_all = full_clear
             || prev_opt.is_none()
@@ -2407,6 +2472,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 || global_subpage_changed
                 || ota_mode_changed
                 || simplified_home_changed
+                || (gp180 && custom_layout_changed)
                 || prev.bootloader_mode != state.bootloader_mode
             {
                 lcd_draw_rect(sink, 0, 0, LCD_WIDTH, LCD_HEIGHT, BG);
@@ -2448,10 +2514,12 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         let hdr_y: u16 = if simplified_home { 8 } else { 6 };
         let hdr_y_sm: u16 = if simplified_home { 11 } else { 9 };
 
+        // Live Set owns the left 224 pixels, even on incremental BT/USB updates.
+        let setlist_header = gp180 && state.page == UiPage::SetlistDeck;
         // Top bar - non-overlapping HX/QC layout (skipped on full-screen Stomp Deck & CustomMain):
         // Left (6..180): P001 + Preset Name on Home, or page title on subpages.
         // Right (184..314): BT | USB | CPU mini bar | Battery icon + %
-        if !is_fullscreen_page && !simplified_home && (redraw_all
+        if !setlist_header && !is_fullscreen_page && !simplified_home && (redraw_all
             || state.save_banner != prev.save_banner
             || state.cpu_guard_banner != prev.cpu_guard_banner
             || state.preset_dirty != prev.preset_dirty
@@ -2466,11 +2534,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 lcd_draw_bytes(sink, 6, hdr_y, b"EXT->TRB GRD", AMBER, TOP_BG, 2);
             } else if state.page == UiPage::Home {
                 let mut slot_buf = [b'P', b'0', b'0', b'1', b' '];
-                format_u16_pad(
-                    crate::normalize_preset_slot(state.slot),
-                    &mut slot_buf[1..4],
-                    3,
-                );
+                format_preset_label(gp180, state.slot, &mut slot_buf);
                 if state.preset_dirty {
                     slot_buf[4] = b'*';
                 }
@@ -2518,7 +2582,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             }
         }
 
-        if !is_fullscreen_page && !simplified_home && (redraw_all || state.bt_active != prev.bt_active) {
+        if !setlist_header && !is_fullscreen_page && !simplified_home && (redraw_all || state.bt_active != prev.bt_active) {
             let (bt_txt, bt_col) = if state.bt_active {
                 (b"BT", BLUE)
             } else {
@@ -2526,7 +2590,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
             };
             lcd_draw_bytes(sink, 185, hdr_y_sm, bt_txt, bt_col, TOP_BG, 1);
         }
-        if !is_fullscreen_page && !simplified_home && (redraw_all || state.usb_configured != prev.usb_configured) {
+        if !setlist_header && !is_fullscreen_page && !simplified_home && (redraw_all || state.usb_configured != prev.usb_configured) {
             let usb_fg = if state.usb_configured { GREEN } else { MUTED };
             lcd_draw_bytes(sink, 202, hdr_y_sm, b"USB", usb_fg, TOP_BG, 1);
         }
@@ -2574,7 +2638,16 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         };
         let (pct_valid, pct, bat_col) = bat_style(state.battery_pct, state.battery_charging);
         let (_, _, prev_bat_col) = bat_style(prev.battery_pct, prev.battery_charging);
-        if !is_fullscreen_page && !simplified_home && (redraw_all
+        #[cfg(feature = "gp180-board")]
+        if let Some(p) = live {
+            if !is_fullscreen_page && !simplified_home && (redraw_all || previous.map(|v| v.master) != Some(p.master)) {
+                let mut value = *b"MST 000%";
+                format_u16_pad(p.master.min(100) as u16, &mut value[4..7], 3);
+                lcd_draw_rect(sink, 260, hdr_y_sm, 60, 10, TOP_BG);
+                lcd_draw_bytes(sink, 261, hdr_y_sm, &value, if p.master == 0 { AMBER } else { WHITE }, TOP_BG, 1);
+            }
+        }
+        if !gp180 && !is_fullscreen_page && !simplified_home && (redraw_all
             || state.battery_pct != prev.battery_pct
             || state.battery_charging != prev.battery_charging)
         {
@@ -2689,7 +2762,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         if custom_active {
             let custom_page_changed = prev_opt
                 .map(|p| {
-                    state.page == UiPage::BlockParams
+                    (state.page == UiPage::BlockParams || (gp180 && state.page == UiPage::CustomMain))
                         && (p.param_cursor / 3) != (state.param_cursor / 3)
                 })
                 .unwrap_or(false);
@@ -2803,7 +2876,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             lcd_draw_rect(sink, bx + 1, by + 1, 42, 3, col_fg);
                             let icon_idx = if is_mix { 12 } else { cat };
                             lcd_draw_icon_16x12(sink, bx + 14, by + 7 + ic_off, &BLOCK_ICONS_16X12[icon_idx], col_fg, tbg);
-                            let tag = if is_mix { b"MIX" } else { BLOCK_NAMES[cat] };
+                            let tag = if is_mix { b"MIX" } else { block_name(cat, slot) };
                             lcd_draw_bytes(
                                 sink,
                                 bx + 13,
@@ -3038,12 +3111,28 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         );
                     }
 
-                    if panel_fresh
+                    #[cfg(feature = "gp180-board")]
+                    if let Some(p) = live {
+                        if panel_fresh || previous.map(|v| (v.bypass, v.exp)) != Some((p.bypass, p.exp)) {
+                            let mut value = *b"EXP:000%";
+                            let label = if p.bypass {
+                                b"BYPASS  "
+                            } else if let Some(pct) = p.exp {
+                                format_u16_pad(pct as u16, &mut value[4..7], 3);
+                                &value
+                            } else {
+                                b"GP180 R5"
+                            };
+                            lcd_draw_rect(sink, 198, 177, 56, 11, TOP_BG);
+                            lcd_draw_bytes(sink, 198, 177, label, if p.bypass { AMBER } else { CYAN }, TOP_BG, 1);
+                        }
+                    }
+                    if !gp180 && (panel_fresh
                         || state.exp_pct != prev.exp_pct
                         || state.exp2_pct != prev.exp2_pct
                         || state.exp1_b_active != prev.exp1_b_active
                         || state.global.exp_source != prev.global.exp_source
-                        || state.global.ext_jack_mode != prev.global.ext_jack_mode
+                        || state.global.ext_jack_mode != prev.global.ext_jack_mode)
                     {
                         let (exp_tag, home_pct): (&[u8; 4], u8) =
                             if state.global.exp_source == 1 && state.global.ext_jack_mode != 0 {
@@ -3074,7 +3163,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         || state.fssd_knobs != prev.fssd_knobs
                     {
                         if sel_empty && state.global.home_quick_knobs == crate::DEFAULT_HOME_QUICK_KNOBS {
-                            lcd_draw_bytes(sink, 12, 197, b"EMPTY SLOT - Hold EDIT to insert FX             ", MUTED, TOP_BG, 1);
+                            lcd_draw_bytes(sink, 12, 197, if gp180 { b"EMPTY SLOT - Hold PARA to insert FX             " } else { b"EMPTY SLOT - Hold EDIT to insert FX             " }, MUTED, TOP_BG, 1);
                         } else {
                             let mut p_line = [b' '; 48];
                             for k in 0..3 {
@@ -3109,7 +3198,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     }
 
                     if panel_fresh {
-                        lcd_draw_bytes(sink, 12, 219, b"PARA:Ed ED:On Hld:Chn", MUTED, TOP_BG, 1);
+                        lcd_draw_bytes(sink, 12, 219, if gp180 { b"PARA:Edit Hold:Chain" } else { b"PARA:Ed ED:On Hld:Chn" }, MUTED, TOP_BG, 1);
                         lcd_draw_bytes(
                             sink,
                             238,
@@ -3182,13 +3271,13 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 };
 
                 let descs = crate::effect_param_descs(state.selected_effect_id, sel);
-                let count = descs.len();
+                let count = if native_snap { 3 } else { descs.len() };
                 let cursor = (state.param_cursor as usize).min(count.saturating_sub(1));
                 let visible = 5usize;
                 let max_scroll = count.saturating_sub(visible);
                 let scroll = (state.param_scroll as usize).min(max_scroll);
 
-                let prev_count = crate::effect_param_descs(prev.selected_effect_id, prev_sel).len();
+                let prev_count = if native_snap { 3 } else { crate::effect_param_descs(prev.selected_effect_id, prev_sel).len() };
                 let prev_cursor = (prev.param_cursor as usize).min(prev_count.saturating_sub(1));
                 let prev_scroll = (prev.param_scroll as usize).min(prev_count.saturating_sub(visible));
 
@@ -3206,6 +3295,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     lcd_draw_rect(sink, 8, 32, 4, 30, block_col);
                     let icon_idx = if sel_empty { CATEGORY_COUNT } else if sel_is_mix { 12 } else { sel_cat };
                     lcd_draw_icon_16x12(sink, 16, 41, &BLOCK_ICONS_16X12[icon_idx], block_col, CARD_BG);
+                    if gp180 && !redraw_all {
+                        clear_text_field(sink, 38, 40, 212, CARD_BG, 2);
+                    }
                     if sel_empty {
                         lcd_draw_bytes(sink, 38, 40, b"Empty Slot    ", MUTED, CARD_BG, 2);
                     } else {
@@ -3226,6 +3318,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     || sel_route != prev_sel_route
                     || sel_empty != prev_sel_empty
                 {
+                    if gp180 && !redraw_all {
+                        clear_text_field(sink, 212, 43, 276, CARD_BG, 1);
+                    }
                     if sel_empty {
                         lcd_draw_bytes(sink, 212, 43, b"[EMPTY]     ", MUTED, CARD_BG, 1);
                     } else {
@@ -3270,7 +3365,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         || state.selected_effect_id != prev.selected_effect_id
                         || sel_empty != prev_sel_empty);
                 if effect_changed {
-                    lcd_draw_rect(sink, 8, 68, 304, 166, BG);
+                    // EQ and dynamics plots start two lines above the first value row.
+                    let top = if gp180 { 66 } else { 68 };
+                    lcd_draw_rect(sink, 8, top, 304, 234 - top, BG);
                 }
 
                 let eq_model_idx = crate::effect_model_from_id(state.selected_effect_id, sel);
@@ -3290,7 +3387,16 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 let prev_nam_pwr_val = prev.block_params[crate::NAM_PWR_AMP_PARAM_IDX];
                 let nam_pwr_toggled = sel_cat == 3
                     && ((nam_pwr_val >= 0.5) != (prev_nam_pwr_val >= 0.5));
-                if !sel_empty && sel_cat == CAT_USB_FX_LOOP {
+                if native_snap {
+                    #[cfg(feature = "gp180-board")]
+                    if redraw_all || effect_changed || state.fssd_knobs != prev.fssd_knobs {
+                        lcd_draw_rect(sink, 8, 68, 304, 105, BG);
+                        lcd_draw_bytes(sink, 16, 84, b"SNAPTONE", CYAN, BG, 2);
+                        lcd_draw_bytes(sink, 16, 119, b"K1 Gain    K2 Profile    K3 Output", WHITE, BG, 1);
+                        lcd_draw_bytes(sink, 16, 142, b"PARA: Profile   Push: On/Off", MUTED, BG, 1);
+                        draw_quick_knob_dock(sink, &state.fssd_knobs, None, true);
+                    }
+                } else if !sel_empty && sel_cat == CAT_USB_FX_LOOP {
                     if redraw_all
                         || effect_changed
                         || sel_on != prev_sel_on
@@ -3452,7 +3558,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             draw_box_outline(sink, 8, y, 304, 30, 1, if state.param_editing { AMBER } else { WHITE });
                         }
                         let mut lbl = [b' '; 9];
-                        copy_label(&mut lbl, d.name.as_bytes());
+                        copy_label(&mut lbl, param_label(gp180, d.name));
                         lcd_draw_bytes(sink, 18, y + 8, &lbl, WHITE, row_bg, 2);
                         let val = read_desc_param_val(
                             &d,
@@ -3730,7 +3836,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                                 lcd_draw_bytes(sink, 14, y + 11, &ktag, AMBER, row_bg, 1);
                             }
                             let mut lbl = [b' '; 9];
-                            copy_label(&mut lbl, d.name.as_bytes());
+                            copy_label(&mut lbl, param_label(gp180, d.name));
                             lcd_draw_bytes(sink, 
                                 36,
                                 y + 8,
@@ -3785,6 +3891,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             } else {
                                 let mut vbuf = [b' '; 7];
                                 format_param_right(&d, val, sel_cat, &mut vbuf);
+                                if gp180 && !row_bg_changed {
+                                    clear_text_field(sink, 150, y + 8, 242, row_bg, 2);
+                                }
                                 lcd_draw_bytes(sink, 
                                     150,
                                     y + 8,
@@ -3831,7 +3940,12 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
 
                 if redraw_all {
                     lcd_draw_rect(sink, 8, 32, 304, 22, CARD_BG);
-                    lcd_draw_bytes(sink, 14, 39, b"PARA:Sel  Push/EDIT:On  BACK:Exit", MUTED, CARD_BG, 1);
+                    let hint: &[u8] = if gp180 {
+                        b"PARA:Select  Push:On/Off  Hold:Params"
+                    } else {
+                        b"PARA:Sel  Push/EDIT:On  BACK:Exit"
+                    };
+                    lcd_draw_bytes(sink, 14, 39, hint, MUTED, CARD_BG, 1);
                     lcd_draw_rect(sink, 8, 138, 304, 94, CARD_BG);
                     draw_box_outline(sink, 8, 138, 304, 94, 1, BORDER);
                 }
@@ -3880,7 +3994,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             lcd_draw_rect(sink, bx + 1, by + 1, 42, 2, col_fg);
                             let icon_idx = if is_mix { 12 } else { cat };
                             lcd_draw_icon_16x12(sink, bx + 14, by + 5, &BLOCK_ICONS_16X12[icon_idx], col_fg, tbg);
-                            let tag = if is_mix { b"MIX" } else { BLOCK_NAMES[cat] };
+                            let tag = if is_mix { b"MIX" } else { block_name(cat, slot) };
                             lcd_draw_bytes(sink, bx + 13, by + 19, tag, if on { WHITE } else { MUTED }, tbg, 1);
                             if route == 1 {
                                 lcd_draw_rect(sink, bx + 2, by + 27, 18, 2, CYAN);
@@ -3927,7 +4041,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         lcd_draw_bytes(sink, 18, 192, b"K2 TYPE  : EMPTY (None - 0% DSP)  ", MUTED, CARD_BG, 1);
                     } else {
                         let mut typ_line = *b"K2 TYPE  : NAM  (Stack Any Type)  ";
-                        typ_line[11..14].copy_from_slice(if sel_is_mix { b"MIX" } else { BLOCK_NAMES[sel_cat] });
+                        typ_line[11..14].copy_from_slice(if sel_is_mix { b"MIX" } else { block_name(sel_cat, sel) });
                         lcd_draw_bytes(sink, 18, 192, &typ_line, CYAN, CARD_BG, 1);
                     }
                 }
@@ -4056,6 +4170,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                                     4 => *b"TRB 792",
                                     _ => *b"EXT 864",
                                 },
+                                4 if gp180 && !state.looper.stereo_hw => *b"180s MN",
                                 4 => *b"180s ST",
                                 _ => {
                                     let mut b = *b"BRT 075";
@@ -4076,7 +4191,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         if redraw_all {
                             lcd_draw_rect(sink, 8, 218, 304, 18, TOP_BG);
                             lcd_draw_rect(sink, 8, 218, 304, 1, BORDER);
-                            let hint = b"PARA:Select  EDIT:Enter  BACK:Exit";
+                            let hint = if gp180 { b"PARA:Select  Push:Enter  BACK:Exit" } else { b"PARA:Select  EDIT:Enter  BACK:Exit" };
                             let hw = measure_aa_text_width(hint, 1);
                             let hx = 8 + (304u16.saturating_sub(hw)) / 2;
                             lcd_draw_bytes(sink, hx, 223, hint, MUTED, TOP_BG, 1);
@@ -4102,11 +4217,11 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         let scroll_changed = redraw_all || top_row != prev_top_row;
 
                         // Sub-page context bar (x=8, y=32, w=304, h=24)
-                        if redraw_all
+                        let context_changed = redraw_all
                             || state.param_editing != prev.param_editing
                             || show_eq_plot != prev_show_eq_plot
-                            || cur_pos != prev_pos
-                        {
+                            || cur_pos != prev_pos;
+                        if context_changed {
                             lcd_draw_rect(sink, 8, 32, 304, 24, CARD_BG);
                             lcd_draw_rect(sink, 8, 32, 3, 24, accent);
                             let (hint, hcol): (&[u8], u16) = if state.param_editing {
@@ -4119,6 +4234,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                                     1 => (b"INPUT TRIM & AUTO-CALIB", accent),
                                     2 => (b"MIDI, EXP PEDAL & SWITCH", accent),
                                     3 => (b"DSP CLOCK, KNOBS & SAVE", accent),
+                                    4 if gp180 && !state.looper.stereo_hw => (b"MONO 180s PHRASE LOOPER", accent),
                                     4 => (b"STEREO 180s PHRASE LOOPER", accent),
                                     _ => (b"DISPLAY, BT, POWER & FW", accent),
                                 }
@@ -4127,12 +4243,13 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         }
 
                         if show_eq_plot {
-                            if redraw_all || !prev_show_eq_plot || !global_item_eq(12, g, &prev.global) {
+                            if redraw_all || !prev_show_eq_plot || (gp180 && context_changed) || !global_item_eq(12, g, &prev.global) {
                                 draw_mini_global_eq_curve(sink, 214, 34, 94, 20, g, DIM_PILL, BORDER, CYAN, MUTED);
                             }
                         } else if cat == 2 {
                             if redraw_all
                                 || prev_show_eq_plot
+                                || (gp180 && (context_changed || g.ext_jack_mode != prev.global.ext_jack_mode))
                                 || state.exp_raw != prev.exp_raw
                                 || state.exp_pct != prev.exp_pct
                             {
@@ -4140,9 +4257,10 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                                 let mut exp_hdr = *b"EXP:0000 000%";
                                 format_u16_pad(state.exp_raw.min(4095), &mut exp_hdr[4..8], 4);
                                 format_u16_pad(state.exp_pct.min(100) as u16, &mut exp_hdr[9..12], 3);
-                                lcd_draw_bytes(sink, 224, 41, &exp_hdr, accent, CARD_BG, 1);
+                                let midi = gp180 && state.global.ext_jack_mode != 1;
+                                lcd_draw_bytes(sink, 224, 41, if midi { b"JACK1 MIDI IN" } else { &exp_hdr }, accent, CARD_BG, 1);
                             }
-                        } else if redraw_all || cur_pos != prev_pos {
+                        } else if redraw_all || cur_pos != prev_pos || (gp180 && context_changed) {
                             lcd_draw_rect(sink, 260, 34, 48, 20, CARD_BG);
                             let mut pos_buf = *b"01/09";
                             format_u16_pad((cur_pos + 1) as u16, &mut pos_buf[0..2], 2);
@@ -4258,8 +4376,10 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                                 ),
                                 24 => (b"Looper    ", *b"OPEN >  "),
                                 25 => (b"Help Guide", *b"OPEN >  "),
+                                26 if gp180 => (b"Update    ", *b"POWER ON"),
                                 26 => (b"DFU Mode  ", *b"REBOOT >"),
                                 27 => (b"Gain Calib", *b"RUN 5s >"),
+                                28 if gp180 => (b"Reset UI  ", if state.factory_reset_arm { *b"CONFIRM!" } else { *b"UI ONLY " }),
                                 28 => (
                                     b"FactoryRst",
                                     if state.factory_reset_arm {
@@ -4378,7 +4498,8 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 let g = state.global;
                 let cursor = (state.global_eq_cursor as usize).min(GLOBAL_EQ_MENU_ITEMS - 1);
                 let prev_cursor = (prev.global_eq_cursor as usize).min(GLOBAL_EQ_MENU_ITEMS - 1);
-                if redraw_all || !global_item_eq(11, g, &prev.global) {
+                // GLOBAL item 12 tracks the EQ, item 11 is the MIDI CC profile.
+                if redraw_all || !global_item_eq(if gp180 { 12 } else { 11 }, g, &prev.global) {
                     draw_mini_global_eq_curve(sink, 8, 32, 304, 58, g, DIM_PILL, BORDER, CYAN, MUTED);
                 }
                 let visible = 4usize;
@@ -4440,6 +4561,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     }
                     if row_bg_changed || !global_eq_item_eq(idx, g, &prev.global) {
                         let val_col = if is_cur { CYAN } else { GREEN };
+                        if gp180 && !row_bg_changed {
+                            clear_text_field(sink, 204, y + 8, 311, row_bg, 2);
+                        }
                         lcd_draw_bytes(sink, 204, y + 8, &val_txt, val_col, row_bg, 2);
                     }
                 }
@@ -4495,12 +4619,19 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     || g.exp_auto_engage != prev.global.exp_auto_engage
                     || g.exp2_auto_engage != prev.global.exp2_auto_engage
                 {
-                    let show_exp2 = g.exp_source == 1 && g.ext_jack_mode == 1;
+                    let show_exp2 = gp180 || (g.exp_source == 1 && g.ext_jack_mode == 1);
                     let mut exp_hdr = if show_exp2 { *b"E2:000%" } else { *b"E1:000%" };
                     let live_pct = if show_exp2 { state.exp2_pct } else { state.exp_pct };
                     let auto_thr = if show_exp2 { g.exp2_auto_engage } else { g.exp_auto_engage };
                     format_u16_pad(live_pct.min(100) as u16, &mut exp_hdr[3..6], 3);
-                    lcd_draw_bytes(sink, 204, 43, &exp_hdr, CYAN, CARD_BG, 1);
+                    if gp180 {
+                        exp_hdr[..3].copy_from_slice(b"EXP");
+                    }
+                    let midi = gp180 && g.ext_jack_mode != 1;
+                    if gp180 && !redraw_all {
+                        clear_text_field(sink, 204, 43, 250, CARD_BG, 1);
+                    }
+                    lcd_draw_bytes(sink, 204, 43, if midi { b"MIDI IN" } else { &exp_hdr }, CYAN, CARD_BG, 1);
                     draw_mini_exp_curve(sink, 250, 36, 58, 22, g, live_pct, auto_thr, DIM_PILL, BORDER, CYAN, AMBER, GREEN);
                 }
 
@@ -4515,6 +4646,14 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         || state.exp_cal_target != prev.exp_cal_target;
                     if step_changed {
                         let (title, instr): (&[u8; 20], &[u8; 36]) = match (cal_tgt, state.exp_cal_step) {
+                            (_, 1) if gp180 => (
+                                b"STEP 1/2: EXP HEEL  ",
+                                b"Move EXP back to heel, press PARA   ",
+                            ),
+                            _ if gp180 => (
+                                b"STEP 2/2: EXP TOE   ",
+                                b"Move EXP forward to toe, press PARA ",
+                            ),
                             (0, 1) => (
                                 b"STEP 1/3: EXP1 HEEL ",
                                 b"Move BUILT-IN EXP ALL THE WAY DOWN  ",
@@ -4538,7 +4677,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         };
                         lcd_draw_bytes(sink, 18, 78, title, AMBER, CARD_BG, 2);
                         lcd_draw_bytes(sink, 18, 108, instr, WHITE, CARD_BG, 1);
-                        let footer: &[u8; 36] = if cal_tgt == 0 && state.exp_cal_step == 3 {
+                        let footer: &[u8; 36] = if gp180 {
+                            b"PARA/SAVE: Capture     BACK: Cancel "
+                        } else if cal_tgt == 0 && state.exp_cal_step == 3 {
                             b"PARA/EDIT/SAVE: Capture  BACK:Skip  "
                         } else {
                             b"PARA/EDIT/SAVE: Capture  BACK:Exit  "
@@ -4603,11 +4744,12 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         }
                     }
                 } else {
-                    let cursor = (state.exp_cursor as usize).min(EXP_MENU_ITEMS - 1);
+                    let count = if gp180 { GP180_EXP_ROWS.len() } else { EXP_MENU_ITEMS };
+                    let cursor = (state.exp_cursor as usize).min(count - 1);
                     let visible = 5usize;
                     let scroll = cursor.saturating_sub(visible - 1);
 
-                    let prev_cursor = (prev.exp_cursor as usize).min(EXP_MENU_ITEMS - 1);
+                    let prev_cursor = (prev.exp_cursor as usize).min(count - 1);
                     let prev_scroll = prev_cursor.saturating_sub(visible - 1);
 
                     let fmt_target = |tgt: u8| -> [u8; 8] {
@@ -4641,7 +4783,19 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             || (is_cur != was_cur)
                             || ((is_cur || was_cur) && state.param_editing != prev.param_editing);
 
+                        let idx = if gp180 { GP180_EXP_ROWS[idx] } else { idx };
                         let (name, val_txt): (&[u8], [u8; 8]) = match idx {
+                            1 if gp180 => (b"Jack 1    ", if g.ext_jack_mode == 1 { *b"Ext EXP " } else { *b"MIDI IN " }),
+                            16 if gp180 => (b"Jack 2    ", match g.exp1_toe_cal_raw {
+                                1 => *b"SingleFS",
+                                2 => *b"Dual FS ",
+                                _ => *b"Off     ",
+                            }),
+                            7 if gp180 => (b"EXP Tgt   ", fmt_target(g.exp2_target)),
+                            8 if gp180 => (b"EXP Min   ", fmt_i32_8(g.exp2_cal_min as i32)),
+                            9 if gp180 => (b"EXP Max   ", fmt_i32_8(g.exp2_cal_max as i32)),
+                            10 if gp180 => (b"EXP Cal   ", *b"CALIB > "),
+                            14 if gp180 => (b"AutoEng   ", fmt_auto_eng_8(g.exp2_auto_engage)),
                             0 => (
                                 b"EXP Source",
                                 match g.exp_source {
@@ -4715,13 +4869,16 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             || (is_cur && state.exp_draft_dirty != prev.exp_draft_dirty)
                             || !exp_item_eq(idx, g, &prev.global)
                         {
-                            let val_col = if idx == 6 || idx == 10 || idx == 16 || (is_cur && (state.param_editing || state.exp_draft_dirty)) {
+                            let val_col = if idx == 6 || idx == 10 || (idx == 16 && !gp180) || (is_cur && (state.param_editing || state.exp_draft_dirty)) {
                                 AMBER
                             } else if is_cur {
                                 CYAN
                             } else {
                                 GREEN
                             };
+                            if gp180 && !row_bg_changed {
+                                clear_text_field(sink, 204, y + 8, 311, row_bg, 2);
+                            }
                             lcd_draw_bytes(sink, 204, y + 8, &val_txt, val_col, row_bg, 2);
                         }
                     }
@@ -4745,11 +4902,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         lcd_draw_bytes(sink, 68, FSSD_HEADER_Y + 5, b"MIDI LEARN: PRESS ANY SWITCH", AMBER, TOP_BG, 1);
                     } else {
                         let mut pbuf = [b'P', b'0', b'0', b'1'];
-                        format_u16_pad(
-                            crate::normalize_preset_slot(state.slot),
-                            &mut pbuf[1..4],
-                            3,
-                        );
+                        format_preset_label(gp180, state.slot, &mut pbuf);
                         lcd_draw_bytes(sink, 6, FSSD_HEADER_Y + 5, &pbuf, AMBER, TOP_BG, 1);
                         lcd_draw_bytes(sink, 36, FSSD_HEADER_Y + 5, &preset_name[..10], WHITE, TOP_BG, 1);
                         let sc = state.active_scene.min(3);
@@ -4780,7 +4933,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             sink,
                             288,
                             FSSD_HEADER_Y + 5,
-                            &bat_buf,
+                            if gp180 { b" 180" } else { &bat_buf },
                             if state.battery_pct <= 20 { RED } else { GREEN },
                             TOP_BG,
                             1,
@@ -4844,6 +4997,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     let (badge_txt, badge_bg, badge_fg): (&[u8], u16, u16) = match idx {
                         0 => (b"FS A", if en { AMBER } else { DIM_PILL }, if en { BG } else { EMPTY_COL }),
                         1 => (b"FS B", if en { AMBER } else { DIM_PILL }, if en { BG } else { EMPTY_COL }),
+                        2 if gp180 => (b"FS C", if en { AMBER } else { DIM_PILL }, if en { BG } else { EMPTY_COL }),
                         2 => (b" M3 ", DIM_PILL, if en { CYAN } else { EMPTY_COL }),
                         3 => (b" M4 ", DIM_PILL, if en { CYAN } else { EMPTY_COL }),
                         4 => (b" M5 ", DIM_PILL, if en { CYAN } else { EMPTY_COL }),
@@ -4891,7 +5045,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     let mut sub_lbl = [b' '; 10];
                     let dup_label = |slot_i: usize, out_lbl: &mut [u8; 3], out_sub: &mut [u8; 10]| {
                         let cat = state.block_categories[slot_i.min(11)];
-                        let bname = BLOCK_NAMES[(cat as usize).min(CATEGORY_COUNT - 1)];
+                        let bname = block_name((cat as usize).min(CATEGORY_COUNT - 1), slot_i);
                         out_lbl.copy_from_slice(bname);
                         let mut total = 0usize;
                         let mut ord = 1usize;
@@ -4980,7 +5134,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
 
                     // Bottom bar: trigger mode + CC badge
                     let mut foot = [b' '; 10];
-                    if stomp.trigger_kind == 0 && idx < 2 {
+                    if (stomp.trigger_kind == 0 && idx < 2) || (gp180 && idx == 2) {
                         foot[..5].copy_from_slice(b"HW FS");
                     } else {
                         foot[0] = if stomp.trigger_kind == 2 { b'N' } else { b'C' };
@@ -5084,18 +5238,22 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     let tx = 160u16.saturating_sub(measure_aa_text_width(toast, 2) / 2);
                     lcd_draw_bytes(sink, tx, 112, toast, AMBER, rgb565(18, 22, 28), 2);
                 }
-                if state.stomp_help_open && (redraw_all || !prev.stomp_help_open) {
+                if state.stomp_help_open && (redraw_all || !prev.stomp_help_open
+                    || (gp180 && (hash_changed || toast_changed
+                        || state.stomp_active_mask != prev.stomp_active_mask
+                        || state.fssd_knobs != prev.fssd_knobs)))
+                {
                     lcd_draw_rect(sink, 14, 30, 292, 184, CARD_BG);
                     draw_box_outline(sink, 14, 30, 292, 184, 1, CYAN);
                     lcd_draw_bytes(sink, 24, 38, b"STOMP DECK GUIDE", AMBER, CARD_BG, 2);
                     lcd_draw_bytes(sink, 24, 62,  b"PARA Turn  : Prev / Next Preset", WHITE, CARD_BG, 1);
-                    lcd_draw_bytes(sink, 24, 78,  b"PARA/EDIT  : Open Original (2x6 Chain)", CYAN, CARD_BG, 1);
+                    lcd_draw_bytes(sink, 24, 78, if gp180 { b"PARA Push  : Open Original (2x6 Chain)" } else { b"PARA/EDIT  : Open Original (2x6 Chain)" }, CYAN, CARD_BG, 1);
                     lcd_draw_bytes(sink, 24, 94,  b"K1 / K2 / K3 : P-VOL | BPM | Gain", WHITE, CARD_BG, 1);
-                    lcd_draw_bytes(sink, 24, 110, b"Hold FS A  : Tap Tempo (2.5s timeout)", MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(sink, 24, 110, if gp180 { b"FS C       : Tap Tempo (assign in Suite)" } else { b"Hold FS A  : Tap Tempo (2.5s timeout)" }, MUTED, CARD_BG, 1);
                     lcd_draw_bytes(sink, 24, 126, b"Hold FS B  : Cycle Preset/Stomp/Scene", MUTED, CARD_BG, 1);
                     lcd_draw_bytes(sink, 24, 142, b"A+B Tap    : Tuner [A]Mute/Byp [B]Exit", AMBER, CARD_BG, 1);
-                    lcd_draw_bytes(sink, 24, 158, b"A+B Hold   : Cycle All 4 FS Modes", MUTED, CARD_BG, 1);
-                    lcd_draw_bytes(sink, 24, 180, b"EDIT / BACK: Close Help", GREEN, CARD_BG, 1);
+                    lcd_draw_bytes(sink, 24, 158, if gp180 && state.global.fs_ab_hold_mode == crate::FS_AB_HOLD_DIRECT_LOOPER { b"A+B Hold   : Open Looper" } else { b"A+B Hold   : Cycle All 4 FS Modes" }, MUTED, CARD_BG, 1);
+                    lcd_draw_bytes(sink, 24, 180, if gp180 { b"PARA / BACK: Close Help" } else { b"EDIT / BACK: Close Help" }, GREEN, CARD_BG, 1);
                 }
             }
             UiPage::Looper => {
@@ -5108,7 +5266,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     lcd_draw_bytes(sink, 16, 44, b"HARDWARE LOOPER", CYAN, CARD_BG, 2);
                     lcd_draw_bytes(sink, 16, 178, b"K1:Route  K2:Level  K3:Feedback", AMBER, CARD_BG, 1);
                     lcd_draw_bytes(sink, 16, 194, b"FSA:Rec/Play/Odub  FSB:Stop/Hold:Clr", MUTED, CARD_BG, 1);
-                    lcd_draw_bytes(sink, 16, 224, b"PARA:Undo   FSA+B(Hold)/BACK:Home", MUTED, BG, 1);
+                    lcd_draw_bytes(sink, 16, 224, if gp180 { b"PARA or C:Undo  BACK:Home" } else { b"PARA:Undo   FSA+B(Hold)/BACK:Home" }, MUTED, BG, 1);
                 }
                 if redraw_all || lp.state != plp.state || lp.stereo_hw != plp.stereo_hw {
                     let (tag, bg_c) = match lp.state {
@@ -5182,7 +5340,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     let (hint, col): (&[u8], u16) = if state.param_editing {
                         (b"EDITING  PARA:Val  Push:Done", AMBER)
                     } else {
-                        (b"HOLD DRUM/BACK:Home  FSA:Play", MUTED)
+                        (if gp180 { b"DRUM or A:Play/Stop  BACK:Home" } else { b"HOLD DRUM/BACK:Home  FSA:Play" }, MUTED)
                     };
                     lcd_draw_bytes(sink, 10, 38, hint, col, CARD_BG, 1);
                 }
@@ -5345,7 +5503,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             _ => b"EXT 864",
                         };
                         let mut l0 = HelpLineBuf::new();
-                        l0.push_bytes(b"Firmware : OpenGP150 v");
+                        l0.push_bytes(if gp180 { b"Firmware : OpenGP180 v" } else { b"Firmware : OpenGP150 v" });
                         l0.push_bytes(ver_str.as_bytes());
 
                         let mut l1 = HelpLineBuf::new();
@@ -5360,10 +5518,10 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         l1.push_bytes(b" | GPL-3.0");
 
                         let mut l2 = HelpLineBuf::new();
-                        l2.push_bytes(b"Target   : GP-150 (i.MX-RT1062)");
+                        l2.push_bytes(if gp180 { b"Target   : GP-180 R5" } else { b"Target   : GP-150 (i.MX-RT1062)" });
 
                         let mut l3 = HelpLineBuf::new();
-                        l3.push_bytes(b"Core/Pkg : Cortex-M7F | HTFW v1 | OGPF");
+                        l3.push_bytes(if gp180 { b"Core     : Cortex-M7F | GP-180" } else { b"Core/Pkg : Cortex-M7F | HTFW v1 | OGPF" });
 
                         let mut l4 = HelpLineBuf::new();
                         l4.push_bytes(b"Audio    : ");
@@ -5417,6 +5575,8 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         }
                     } else {
                         let (ttl, lines): ([u8; 22], [&[u8]; 8]) = match p {
+                            #[cfg(feature = "gp180-board")]
+                            0..=3 if gp180 => gp180::HELP[p as usize],
                             1 => (
                                 *b"2/5 STOMP DECK & SCENE",
                                 [
@@ -5479,7 +5639,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     }
                     if page_changed {
                         lcd_draw_rect(sink, 8, 220, 304, 18, BG);
-                        lcd_draw_bytes(sink, 16, 224, b"PARA/K1/EDIT:Next Page   BACK:Global", GREEN, BG, 1);
+                        lcd_draw_bytes(sink, 16, 224, if gp180 { b"PARA or K1:Next Page   BACK:Global" } else { b"PARA/K1/EDIT:Next Page   BACK:Global" }, GREEN, BG, 1);
                     }
                 }
             }
@@ -5490,11 +5650,11 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         if state.setlist_now_name.is_empty() { state.preset_name } else { state.setlist_now_name },
                         if state.setlist_preset_idx > 0 { state.setlist_preset_idx } else { state.slot },
                         state.setlist_scene_idx.min(3),
-                        state.clock_bpm.max(state.drum_bpm as u16),
+                        if gp180 { state.clock_bpm } else { state.clock_bpm.max(state.drum_bpm as u16) },
                         state.battery_pct,
                         if state.setlist_name.is_empty() { b"Setlist" } else { state.setlist_name },
                         state.setlist_song_idx,
-                        state.setlist_song_count.max(1),
+                        if gp180 { state.setlist_song_count } else { state.setlist_song_count.max(1) },
                         if state.setlist_next_name.is_empty() { b"(End of Set)" } else { state.setlist_next_name },
                     );
                 }
@@ -5531,8 +5691,12 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                 }
 
                 if redraw_all || state.slot != prev.slot {
+                    if gp180 && !redraw_all {
+                        // Proportional labels shrink when wrapping 33C to 1A.
+                        lcd_draw_rect(sink, 16, 74, 144, 18, CARD_BG);
+                    }
                     let mut slot_line = *b"SLOT: P001";
-                    format_u16_pad(crate::normalize_preset_slot(state.slot), &mut slot_line[7..10], 3);
+                    format_preset_label(gp180, state.slot, &mut slot_line[6..10]);
                     lcd_draw_bytes(sink, 16, 74, &slot_line, CYAN, CARD_BG, 2);
                 }
 
@@ -5692,41 +5856,72 @@ pub fn render_setlist_deck<S: LcdSink>(
     const CYAN: u16 = rgb565(41, 182, 246);
     const GREEN: u16 = rgb565(67, 209, 88);
     const AMBER: u16 = rgb565(232, 197, 71);
-    lcd_draw_rect(sink, 0, 0, 320, 240, BG);
-    lcd_draw_rect(sink, 0, 0, 320, 26, TOP_BG);
+    let gp180 = is_gp180(sink);
+    if gp180 {
+        // Leave the shared DSP meter (226..254) and MASTER (260..320) intact.
+        lcd_draw_rect(sink, 0, 27, 320, 213, BG);
+        lcd_draw_rect(sink, 0, 0, 224, 26, TOP_BG);
+    } else {
+        lcd_draw_rect(sink, 0, 0, 320, 240, BG);
+        lcd_draw_rect(sink, 0, 0, 320, 26, TOP_BG);
+    }
     lcd_draw_rect(sink, 0, 26, 320, 1, CYAN);
 
     // Top bar: Setlist name | Song idx/count | BPM | Battery
-    let sl_len = setlist_name.iter().position(|&b| b == 0).unwrap_or(setlist_name.len()).min(14);
+    let mut sl_len = setlist_name.iter().position(|&b| b == 0).unwrap_or(setlist_name.len()).min(14);
+    while gp180 && sl_len > 0 && measure_aa_text_width(&setlist_name[..sl_len], 2) > 168 {
+        sl_len -= 1;
+    }
     lcd_draw_bytes(sink, 6, 6, &setlist_name[..sl_len], CYAN, TOP_BG, 2);
 
-    let mut pos_buf = *b"01/04";
-    format_u16_pad((song_idx as u16) + 1, &mut pos_buf[0..2], 2);
-    format_u16_pad(song_count.max(1) as u16, &mut pos_buf[3..5], 2);
-    lcd_draw_bytes(sink, 184, 9, &pos_buf, AMBER, TOP_BG, 1);
+    let empty = is_gp180(sink) && song_count == 0;
+    let mut pos_buf = *b"00/00";
+    if !empty {
+        format_u16_pad((song_idx as u16) + 1, &mut pos_buf[0..2], 2);
+        format_u16_pad(song_count.max(1) as u16, &mut pos_buf[3..5], 2);
+    }
+    if !gp180 {
+        lcd_draw_bytes(sink, 184, 9, &pos_buf, AMBER, TOP_BG, 1);
+    }
 
     let mut bpm_buf = *b"120BPM";
     format_u16_pad(bpm.clamp(40, 300), &mut bpm_buf[0..3], 3);
-    lcd_draw_bytes(sink, 226, 9, &bpm_buf, TEXT, TOP_BG, 1);
+    lcd_draw_bytes(sink, if gp180 { 181 } else { 226 }, 9, &bpm_buf, TEXT, TOP_BG, 1);
 
-    let mut bat_buf = *b"    ";
-    let bp = battery_pct.min(100);
-    if bp >= 100 {
-        bat_buf = *b"100%";
-    } else if bp >= 10 {
-        bat_buf[1] = b'0' + (bp / 10);
-        bat_buf[2] = b'0' + (bp % 10);
-        bat_buf[3] = b'%';
-    } else {
-        bat_buf[2] = b'0' + bp;
-        bat_buf[3] = b'%';
+    if !gp180 {
+        let mut bat_buf = *b"    ";
+        let bp = battery_pct.min(100);
+        if bp >= 100 {
+            bat_buf = *b"100%";
+        } else if bp >= 10 {
+            bat_buf[1] = b'0' + (bp / 10);
+            bat_buf[2] = b'0' + (bp % 10);
+            bat_buf[3] = b'%';
+        } else {
+            bat_buf[2] = b'0' + bp;
+            bat_buf[3] = b'%';
+        }
+        lcd_draw_bytes(sink, 280, 9, &bat_buf, GREEN, TOP_BG, 1);
     }
-    lcd_draw_bytes(sink, 280, 9, &bat_buf, GREEN, TOP_BG, 1);
 
     // Main song card
     lcd_draw_rect(sink, 10, 40, 300, 134, CARD_BG);
     draw_box_outline(sink, 10, 40, 300, 134, 1, BORDER);
-    lcd_draw_bytes(sink, 20, 52, b"NOW PLAYING", MUTED, CARD_BG, 1);
+    if gp180 {
+        lcd_draw_bytes(sink, if empty { 20 } else { 117 }, 52, &pos_buf, AMBER, CARD_BG, 1);
+    }
+    if empty {
+        lcd_draw_bytes(sink, 20, 74, b"Empty setlist", TEXT, CARD_BG, 2);
+        lcd_draw_bytes(sink, 20, 120, b"Add songs in Suite / Setlists", CYAN, CARD_BG, 1);
+        lcd_draw_bytes(sink, 12, 220, b"K1: Choose setlist", GREEN, BG, 1);
+        return;
+    }
+    if is_gp180(sink) {
+        lcd_draw_bytes(sink, 20, 52, b"SELECTED SONG", MUTED, CARD_BG, 1);
+        lcd_draw_bytes(sink, 176, 52, b"HOLD PARA TO LOAD", CYAN, CARD_BG, 1);
+    } else {
+        lcd_draw_bytes(sink, 20, 52, b"NOW PLAYING", MUTED, CARD_BG, 1);
+    }
 
     let s_end = song_name.iter().position(|&b| b == 0).unwrap_or(song_name.len()).min(16);
     let s_slice = if s_end == 0 { b"Untitled" as &[u8] } else { &song_name[..s_end] };
@@ -5736,7 +5931,7 @@ pub fn render_setlist_deck<S: LcdSink>(
     lcd_draw_rect(sink, 20, 122, 110, 32, ROW_SEL_BG);
     draw_box_outline(sink, 20, 122, 110, 32, 1, CYAN);
     let mut p_buf = *b"P001";
-    format_u16_pad(crate::normalize_preset_slot(preset_slot), &mut p_buf[1..4], 3);
+    format_preset_label(is_gp180(sink), preset_slot, &mut p_buf);
     lcd_draw_bytes(sink, 51, 130, &p_buf, CYAN, ROW_SEL_BG, 2);
 
     lcd_draw_rect(sink, 144, 122, 110, 32, ROW_SEL_BG);
@@ -5752,9 +5947,15 @@ pub fn render_setlist_deck<S: LcdSink>(
     lcd_draw_bytes(sink, 58, 193, &next_song_name[..n_end], TEXT, ROW_SEL_BG, 1);
 
     // Footer hints
-    lcd_draw_bytes(sink, 12, 220, b"[A] PREV SONG", MUTED, BG, 1);
-    lcd_draw_bytes(sink, 124, 220, b"[HOLD B] MODE", AMBER, BG, 1);
-    lcd_draw_bytes(sink, 228, 220, b"[B] NEXT SONG", GREEN, BG, 1);
+    if is_gp180(sink) {
+        lcd_draw_bytes(sink, 10, 220, b"A/B: SONG", MUTED, BG, 1);
+        lcd_draw_bytes(sink, 90, 220, b"K1: LIST", GREEN, BG, 1);
+        lcd_draw_bytes(sink, 164, 220, b"C: TAP    HOLD C: SCENE", AMBER, BG, 1);
+    } else {
+        lcd_draw_bytes(sink, 12, 220, b"[A] PREV SONG", MUTED, BG, 1);
+        lcd_draw_bytes(sink, 124, 220, b"[HOLD B] MODE", AMBER, BG, 1);
+        lcd_draw_bytes(sink, 228, 220, b"[B] NEXT SONG", GREEN, BG, 1);
+    }
 }
 
 /// Renders the 5-second "Strum Hard" Gain Calibration screen (320x240, dB-scaled meter).
@@ -6729,6 +6930,7 @@ fn render_simplified_home<S: LcdSink>(
     preset_name: &[u8; 13],
     redraw_all: bool,
 ) {
+    let gp180 = is_gp180(sink);
     const BG: u16 = UI_MATTE_BG;
     const TOP_BG: u16 = UI_MATTE_TOP;
     const CARD_BG: u16 = UI_MATTE_SURFACE;
@@ -6764,7 +6966,7 @@ fn render_simplified_home<S: LcdSink>(
             lcd_draw_rect(sink, 0, 4, LCD_WIDTH, 22, TOP_BG);
             lcd_draw_rect(sink, 0, 26, LCD_WIDTH, 1, BORDER);
             let mut pbuf = [b'P', b'0', b'0', b'1', b' '];
-            format_u16_pad(crate::normalize_preset_slot(state.slot), &mut pbuf[1..4], 3);
+            format_preset_label(gp180, state.slot, &mut pbuf);
             if state.preset_dirty {
                 pbuf[4] = b'*';
             }
@@ -6787,6 +6989,7 @@ fn render_simplified_home<S: LcdSink>(
             lcd_draw_bytes(sink, 244, 11, b"USB", if state.usb_configured { GREEN } else { MUTED }, TOP_BG, 1);
             let mut bbuf = *b"100%";
             format_u16_pad(state.battery_pct.min(100) as u16, &mut bbuf[0..3], 3);
+            if gp180 { bbuf = *b" -- "; }
             lcd_draw_bytes(sink, 286, 11, &bbuf, if state.battery_pct <= 20 { RED } else { GREEN }, TOP_BG, 1);
         }
 
@@ -6804,7 +7007,7 @@ fn render_simplified_home<S: LcdSink>(
             lcd_draw_rect(sink, 6, 171, 66, 1, BORDER);
             let icon_idx = if is_empty { crate::CATEGORY_COUNT } else { sel_cat };
             lcd_draw_icon_16x12(sink, 31, 52, &BLOCK_ICONS_16X12[icon_idx], if on { CYAN } else { UI_MATTE_TEXT_DIM }, CARD_BG);
-            let tag = short_cat_tag(sel_cat);
+            let tag = slot_tag(gp180, sel, sel_cat);
             let tx = 39u16.saturating_sub(measure_aa_text_width(tag, 2) / 2);
             lcd_draw_bytes(sink, tx, 73, tag, ccol, CARD_BG, 2);
 
@@ -6847,7 +7050,7 @@ fn render_simplified_home<S: LcdSink>(
                 );
             }
             lcd_draw_rect(sink, 76, 156, 238, 18, BG);
-            lcd_draw_bytes(sink, 82, 161, b"K1-3:Knobs  PARA:Edit  EDIT:On/Off", UI_MATTE_TEXT_DIM, BG, 1);
+            lcd_draw_bytes(sink, 82, 161, if gp180 { b"K1-3:Knobs  PARA:Edit  Hold:Chain" } else { b"K1-3:Knobs  PARA:Edit  EDIT:On/Off" }, UI_MATTE_TEXT_DIM, BG, 1);
         }
 
         if redraw_all
@@ -6871,7 +7074,7 @@ fn render_simplified_home<S: LcdSink>(
                 let tbg = if is_sel { UI_MATTE_SURFACE_HI } else if on { CARD_BG } else { BG };
                 lcd_draw_rect(sink, bx, by, 24, 42, tbg);
                 lcd_draw_rect(sink, bx, by, 24, if is_sel { 2 } else { 1 }, if is_sel { WHITE } else { dot_col });
-                let tag = short_cat_tag(cat);
+                let tag = slot_tag(gp180, slot, cat);
                 let show = tag.len().min(3);
                 let tx = bx + (24u16.saturating_sub(measure_aa_text_width(&tag[..show], 1))) / 2;
                 lcd_draw_bytes(
@@ -6906,6 +7109,7 @@ fn render_block_params_rotary<S: LcdSink>(
     cursor: usize,
     force_redraw: bool,
 ) {
+    let gp180 = is_gp180(sink);
     const BG: u16 = UI_MATTE_BG;
     const TOP_BG: u16 = UI_MATTE_TOP;
     const BORDER: u16 = UI_MATTE_HAIRLINE;
@@ -6976,7 +7180,7 @@ fn render_block_params_rotary<S: LcdSink>(
                     sink,
                     CX[k],
                     122,
-                    d.name.as_bytes(),
+                    param_label(gp180, d.name),
                     trimmed,
                     pct_q10,
                     knob_accent,
@@ -7032,6 +7236,7 @@ fn render_quick_knob_menu<S: LcdSink>(
     prev: &CachedUiState,
     redraw_all: bool,
 ) {
+    let gp180 = is_gp180(sink);
     const BG: u16 = rgb565(11, 13, 16);
     const CARD_BG: u16 = rgb565(22, 26, 33);
     const ROW_SEL_BG: u16 = rgb565(30, 38, 48);
@@ -7148,6 +7353,9 @@ fn render_quick_knob_menu<S: LcdSink>(
                     vbuf[..s.len()].copy_from_slice(s);
                     s.len()
                 };
+                if gp180 && vbuf[..vlen].ends_with(b"Master") {
+                    vbuf[vlen-6..vlen].copy_from_slice(b"AmpVol");
+                }
                 let scale: u8 = if vlen <= 9 && (vlen as u16 * 12) <= (pill_w - 8) { 2 } else { 1 };
                 let tw = (vlen as u16) * 6 * (scale as u16);
                 let tx = pill_x + (pill_w.saturating_sub(tw)) / 2;
@@ -7272,6 +7480,7 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
     preset_name: &[u8; 13],
     redraw_all: bool,
 ) {
+    let gp180 = is_gp180(sink);
     let layout = state.custom_lcd;
     let bg = layout.bg_rgb565;
     let accent = if layout.accent_rgb565 != 0 {
@@ -7306,7 +7515,7 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
         b"C ", b"C#", b"D ", b"D#", b"E ", b"F ", b"F#", b"G ", b"G#", b"A ", b"A#", b"B ",
     ];
 
-    let active_page: u8 = if state.page == UiPage::BlockParams {
+    let active_page: u8 = if state.page == UiPage::BlockParams || (gp180 && state.page == UiPage::CustomMain) {
         (state.param_cursor / 3).min(6)
     } else {
         0
@@ -7587,7 +7796,7 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
                 crate::LcdWidgetKind::PresetTitle => {
                     lcd_draw_rect(sink, x, y, rw, rh, bg);
                     let mut pbuf = [b'P', b'0', b'0', b'1', b' '];
-                    format_u16_pad(crate::normalize_preset_slot(state.slot), &mut pbuf[1..4], 3);
+                    format_preset_label(gp180, state.slot, &mut pbuf);
                     if state.preset_dirty {
                         pbuf[4] = b'*';
                     }
@@ -7637,6 +7846,7 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
                     if cx + 24 <= x + rw {
                         let mut bbuf = *b"100%";
                         format_u16_pad(state.battery_pct.min(100) as u16, &mut bbuf[0..3], 3);
+                        if gp180 { bbuf = *b" -- "; }
                         lcd_draw_bytes(sink, cx, ty, &bbuf, if state.battery_pct <= 20 { RED } else { GREEN }, fill_card, 1);
                     }
                 }
@@ -7687,7 +7897,7 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
                                 draw_box_outline(sink, tx, ty, tw, th, 1, WHITE);
                             }
                             if tw >= 20 && th >= 14 {
-                                let tag = short_cat_tag(cat);
+                                let tag = slot_tag(gp180, slot, cat);
                                 let lx = tx + (tw.saturating_sub(tag.len() as u16 * 6)) / 2;
                                 let ly = ty + (th.saturating_sub(7)) / 2;
                                 lcd_draw_bytes(sink, lx, ly, tag, if is_empty { BORDER } else { WHITE }, tbg, 1);
@@ -7718,7 +7928,27 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
                             let mut lbl = [b'F', b'S', b'1' + (i as u8)];
                             let slice: &[u8] = if st.enabled && tgt.kind == 1 {
                                 let sl = (tgt.slot as usize).min(11);
-                                short_cat_tag((state.block_categories[sl] as usize).min(11))
+                                slot_tag(gp180, sl, (state.block_categories[sl] as usize).min(11))
+                            } else if gp180 && st.enabled {
+                                lbl = match tgt.kind {
+                                    2 | 16 => *b"A/B",
+                                    3 => *b"MOD",
+                                    4 => *b"TAP",
+                                    5 => *b"TUN",
+                                    6 => *b"FS ",
+                                    7 => *b"P+ ",
+                                    8 => *b"P- ",
+                                    9 => *b"DRM",
+                                    10 => [b'S', b'C', b'1' + tgt.param.min(3)],
+                                    11 => *b"S+ ",
+                                    12 => *b"S- ",
+                                    13 => *b"REC",
+                                    14 => *b"STP",
+                                    15 => *b"GRP",
+                                    17 => *b"CLR",
+                                    _ => lbl,
+                                };
+                                &lbl
                             } else if st.enabled && tgt.kind == 5 {
                                 lbl[0] = b'S';
                                 lbl[1] = b'C';
@@ -7853,7 +8083,7 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
                     lcd_draw_rect(sink, x, y, rw, rh, fill_card);
                     let sel = (state.selected_block as usize).min(11);
                     let cat = (state.block_categories[sel] as usize).min(11);
-                    let tag = short_cat_tag(cat);
+                    let tag = slot_tag(gp180, sel, cat);
                     let mlen = state.selected_model_label
                         .iter()
                         .rposition(|&c| c != 0 && c != b' ')
@@ -7909,7 +8139,13 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
                 }
                 crate::LcdWidgetKind::FooterHints => {
                     lcd_draw_rect(sink, x, y, rw, rh, fill_card);
-                    let txt = b"PARA:Preset  K1-3:Knob  EDIT:FX";
+                    let txt: &[u8] = if gp180 {
+                        match state.page {
+                            UiPage::BlockParams => b"PARA:Edit  K1-3:Knob  BACK:Return",
+                            UiPage::StompGig => b"PARA:Preset  K1-3:Knob  Push:FX",
+                            _ => b"PARA:Block  K1-3:Knob  Keys:Suite",
+                        }
+                    } else { b"PARA:Preset  K1-3:Knob  EDIT:FX" };
                     let mut show = txt.len();
                     while show > 0 && measure_aa_text_width(&txt[..show], 1) > rw.saturating_sub(4) {
                         show -= 1;
@@ -7949,7 +8185,7 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
                     lcd_draw_rect(sink, x, y, rw, rh, if w.has_fill() { CARD } else { bg });
                     let tbg = if w.has_fill() { CARD } else { bg };
                     let blen = layout.custom_banner.iter().rposition(|&c| c != 0 && c != b' ').map(|i| i + 1).unwrap_or(0);
-                    let slice = if blen > 0 { &layout.custom_banner[..blen] } else { b"OPENGP150" };
+                    let slice = if blen > 0 { &layout.custom_banner[..blen] } else if gp180 { b"OPENGP180" } else { b"OPENGP150" };
                     let mut sc = if font_ov > 0 { font_ov.min(3) } else { w.arg0.clamp(1, 2) };
                     while sc > 1 && measure_aa_text_width(&slice[..slice.len()], sc) > rw {
                         sc -= 1;

@@ -10,9 +10,14 @@ pub mod acoustic_sim;
 pub mod bt_proto;
 pub mod cab_sim;
 pub mod dataxfer;
+#[cfg(feature = "gp180-board")]
+pub mod device;
+#[cfg(feature = "gp180-board")]
+pub use device::Device;
 pub mod drum_kit_data;
 pub mod drums;
 pub mod dsp;
+pub mod editor;
 pub mod ext_host;
 pub mod fcb;
 pub mod fs_ctrl;
@@ -25,9 +30,16 @@ pub mod midi;
 pub mod nam;
 #[cfg(not(target_os = "none"))]
 pub mod ogp_bundle;
+#[cfg(feature = "gp180-board")]
+pub mod panel;
+#[cfg(feature = "gp180-board")]
+pub mod performance;
 pub mod pmu;
+pub mod runtime;
 pub mod setlist;
 pub mod simd_arm;
+#[cfg(feature = "gp180-board")]
+pub mod snaptone;
 pub mod spillover;
 pub mod uac2;
 pub mod user_fx;
@@ -290,6 +302,8 @@ pub const CMD_FW_UPDATE_END: u32 = 0x1106E;
 pub const CMD_SUITE_FW_HEAD: u32 = 0x00070;
 
 // OpenGP150 custom open-source firmware SysEx extensions.
+/// GP-180 Suite extension. Stage an entire V9 graph plus scenes as one live edit.
+pub const CMD_GP180_APPLY_PRESET: u32 = 0x330DF;
 pub const CMD_CUSTOM_LCD_LAYOUT: u32 = 0x330E0;
 pub const CMD_CUSTOM_SCENE_SYNC: u32 = 0x330E1;
 pub const CMD_CUSTOM_USER_FX: u32 = 0x330E2;
@@ -5631,6 +5645,12 @@ pub fn format_param_value(desc: &BlockParamDesc, val: f32, cat: usize, out: &mut
 /// Losslessly upgrades legacy `v0.1.x..v0.2.4` preset images (`schema_ver == 0` at `0x3C`) to Schema v2
 /// and `v0.3.x` Schema v2 NAM blocks (`0..100` knobs) to Schema v3 Desktop NAM physical units (`Input/Output dB`, `0..10 ToneStack`, `EQ`, `Norm`).
 pub fn migrate_legacy_preset_bytes(preset: &mut [u8; PRESET_LEN]) -> bool {
+    // The old GP-150 migration rewrites slot references above NAM_BANK and
+    // repurposes reserved bytes. No native GP-180/T7 migration is defined.
+    #[cfg(feature = "gp180-board")]
+    if u16::from_le_bytes([preset[12], preset[13]]) == Device::Gp180.profile().preset_id {
+        return false;
+    }
     if preset[0] != 0x11 || preset[1] != 0x30 {
         return false;
     }

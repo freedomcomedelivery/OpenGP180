@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(gp180_board)");
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.starts_with("thumbv7em") {

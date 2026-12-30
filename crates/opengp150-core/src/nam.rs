@@ -55,6 +55,9 @@ struct DtcmA2Mirror {
 #[cfg(target_os = "none")]
 unsafe impl Sync for DtcmA2Mirror {}
 #[cfg(target_os = "none")]
+// GP-180 has 32 KiB DTCM for the main stack, ISR stack and .bss together.
+// Place these cached weights in SDRAM to reserve stack for the 8-channel kernel.
+#[cfg_attr(feature = "gp180-board", unsafe(link_section = ".sdram_bss"))]
 static DTCM_A2_MIRROR: DtcmA2Mirror = DtcmA2Mirror {
     key: core::cell::UnsafeCell::new([0; 4]),
     data: core::cell::UnsafeCell::new(DtcmA2Weights {

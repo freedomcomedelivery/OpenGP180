@@ -530,6 +530,21 @@ impl DrumEngine {
         drum: &DrumState,
         tone_0_100: u8,
     ) -> bool {
+        self.process_stereo_block_with_reader(left, right, drum, tone_0_100, |idx, _| {
+            ULAW_TO_F32[DRUM_KIT_ULAW[idx] as usize]
+        })
+    }
+
+    /// Same transport and voice mixer, with alternative sample storage. The
+    /// reader gets the absolute 48 kHz sample index and exclusive hit end.
+    pub fn process_stereo_block_with_reader(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        drum: &DrumState,
+        tone_0_100: u8,
+        read: impl Fn(usize, usize) -> f32,
+    ) -> bool {
         let n = left.len().min(right.len());
         if n == 0 {
             return false;
@@ -631,7 +646,7 @@ impl DrumEngine {
                 }
                 let idx = v.pos as usize;
                 if idx < (v.end as usize) && idx < DRUM_KIT_ULAW.len() {
-                    let s = ULAW_TO_F32[DRUM_KIT_ULAW[idx] as usize] * v.choke_gain;
+                    let s = read(idx, v.end as usize) * v.choke_gain;
                     sum_l += s * v.gain_l;
                     sum_r += s * v.gain_r;
                     v.pos += 1;

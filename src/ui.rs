@@ -829,6 +829,7 @@ pub struct OpenGp150App {
     pending_sequential: Option<SequentialRig>,
     pending_seq_cab: Option<(u16, String, Vec<u8>, bool)>,
     user_fx_slots: Vec<opengp150_core::UserFxSlotSummary>,
+    gp180_user_fx: Option<EffectDef>,
     user_fx_upload_slot: u8,
     user_fx_upload_cat: u8,
     user_fx_assign_chain: u8,
@@ -878,6 +879,8 @@ pub struct OpenGp150App {
     pending_factory_reset_scope: Option<u8>,
     setlist_bank: opengp150_core::setlist::SetlistBank,
     setlist_edit_idx: usize,
+    gp180_saved_lists: [Option<opengp150_core::Setlist>; opengp150_core::SETLIST_COUNT],
+    gp180_load_list: bool,
     setlist_name_draft: String,
     new_song_name: String,
     new_song_preset: u8,
@@ -939,6 +942,10 @@ pub struct OpenGp150App {
     qa_shots: Option<DesktopQaShotRunner>,
 }
 
+const GP180_R5_SCOPE: &str = "GP-180 R5 · Import replaces the active preset, scenes and assignments. Auto Save may write it immediately. Load matching NAM, IR and User FX slots separately in Vault. GP-150 updates are disabled.";
+const GP180_R4_SCOPE: &str = "GP-180 R4 · Import replaces the active preset, scenes and assignments. Auto Save can write immediately. Global settings, setlists and libraries stay on the pedal. GP-150 updates are disabled.";
+const GP180_SCOPE: &str = "OpenGP180 USB · Presets, effects and scenes only. Import replaces the active sound. Auto Save may write it immediately. MIDI, globals and IR/NAM files stay on the pedal. GP-150 updates are disabled.";
+
 struct UsbHydrateSnapshot {
     preset: Option<Result<Preset, String>>,
     custom_info: Option<CustomFwInfo>,
@@ -960,6 +967,11 @@ struct UsbHydrateSnapshot {
     looper: Option<LooperStatus>,
     custom_lcd_screens: [Option<CustomLcdLayout>; opengp150_core::CUSTOM_LCD_SCREEN_COUNT],
     lib_slots: Option<Vec<SlotEntry>>,
+    user_fx_slots: Option<Vec<opengp150_core::UserFxSlotSummary>>,
+}
+
+fn gp180_library(kind: LibraryKind) -> LibraryKind {
+    if kind == LibraryKind::Alt { LibraryKind::CabIr } else { kind }
 }
 
 fn hydrate_usb_link(target: &mut TargetLink, lib_kind: LibraryKind) -> UsbHydrateSnapshot {
@@ -984,12 +996,35 @@ fn hydrate_usb_link(target: &mut TargetLink, lib_kind: LibraryKind) -> UsbHydrat
         looper: None,
         custom_lcd_screens: [None; opengp150_core::CUSTOM_LCD_SCREEN_COUNT],
         lib_slots: None,
+        user_fx_slots: None,
     };
     if target.session_mode() == Some(0) {
         return snap;
     }
     snap.preset = Some(target.read_preset(None));
     snap.custom_info = target.custom_info().ok();
+    if target.is_gp180() {
+        snap.custom_telemetry = target.custom_telemetry().ok();
+        snap.scenes = target.get_scenes().ok();
+        snap.global = target.get_global().ok();
+        if target.is_gp180_r4() {
+            snap.ctrl_map = target.get_ctrl_map().ok();
+            snap.stomp_cfg = target.get_stomp_config().ok();
+            snap.cc_maps = target.get_cc_maps().ok();
+            snap.midi_diag = target.get_midi_diag().ok();
+            snap.drum = target.get_drum().ok();
+        }
+        if target.is_gp180_r5() {
+            snap.slot_long_names = target.read_slot_long_names().ok();
+            snap.lib_slots = target.read_library_slots(gp180_library(lib_kind)).ok();
+            snap.user_fx_slots = target.list_user_fx().ok();
+            snap.custom_nam_diag = target.read_nam_diag().ok();
+            for (id, screen) in snap.custom_lcd_screens.iter_mut().enumerate() {
+                *screen = target.get_custom_lcd_layout_screen(id as u8).ok();
+            }
+        }
+        return snap;
+    }
     if snap.custom_info.is_some() {
         snap.custom_telemetry = target.custom_telemetry().ok();
         snap.custom_nam_diag = target.read_nam_diag().ok();
@@ -1202,6 +1237,7 @@ impl Default for OpenGp150App {
             user_fx_slots: (0..opengp150_core::USER_FX_SLOTS)
                 .map(|i| opengp150_core::UserFxSlotSummary::empty(i as u8))
                 .collect(),
+            gp180_user_fx: None,
             user_fx_upload_slot: 0,
             user_fx_upload_cat: opengp150_core::USER_FX_CAT_DST,
             user_fx_assign_chain: 2,
@@ -1250,6 +1286,8 @@ impl Default for OpenGp150App {
             pending_factory_reset_scope: None,
             setlist_bank: opengp150_core::setlist::SetlistBank::empty(),
             setlist_edit_idx: 0,
+            gp180_saved_lists: [None; opengp150_core::SETLIST_COUNT],
+            gp180_load_list: false,
             setlist_name_draft: String::new(),
             new_song_name: String::new(),
             new_song_preset: 1,
@@ -1453,7 +1491,23 @@ impl OpenGp150App {
         if let Some(link) = self.link.as_mut() {
             match link.read_preset(Some(slot)) {
                 Ok(p) => {
-                    let sc = link.get_scenes().ok();
+                    let (p, sc) = if link.is_gp180_r4() {
+                        let (base, scenes, ctrl, midi) = match link.gp180_snapshot(slot) {
+                            Ok(data) => data,
+                            Err(error) => {
+                                self.status_msg = format!("Could not verify P{slot:03} assignments. Reload the slot. {error}");
+                                self.target_slot = self.preset.slot;
+                                return;
+                            }
+                        };
+                        self.ctrl_map = ctrl;
+                        self.midi_cfg = midi;
+                        if let Ok(drum) = link.get_drum() { self.drum = drum; }
+                        self.deferred_drag_updates.clear();
+                        (base, Some(scenes))
+                    } else {
+                        (p, link.get_scenes().ok())
+                    };
                     self.name_draft = p.name.clone();
                     self.preset = p;
                     self.cache_current_preset_name();
@@ -1576,7 +1630,28 @@ impl OpenGp150App {
         });
     }
 
+    fn gp180_connected(&self) -> bool {
+        self.link.as_ref().is_some_and(TargetLink::is_gp180)
+    }
+
+    fn gp180_r4(&self) -> bool {
+        self.link.as_ref().is_some_and(TargetLink::is_gp180_r4)
+    }
+
+    fn gp180_r5(&self) -> bool {
+        self.link.as_ref().is_some_and(TargetLink::is_gp180_r5)
+    }
+
+    fn gp180_scope(&self) -> &'static str {
+        if self.gp180_r5() { GP180_R5_SCOPE } else if self.gp180_r4() { GP180_R4_SCOPE } else { GP180_SCOPE }
+    }
+
     fn activate_link(&mut self, mut target: TargetLink) {
+        if target.is_gp180() {
+            let snap = hydrate_usb_link(&mut target, self.lib_kind);
+            self.apply_usb_hydrate_snapshot(target, snap);
+            return;
+        }
         self.consecutive_link_errors = 0;
         let label = target.label().to_string();
         if !target.is_virtual() && target.session_mode() == Some(0) {
@@ -1868,6 +1943,55 @@ impl OpenGp150App {
     }
 
     fn apply_usb_hydrate_snapshot(&mut self, target: TargetLink, snap: UsbHydrateSnapshot) {
+        if target.is_gp180() {
+            if target.session_mode() != Some(1)
+                || !snap.custom_info.as_ref().is_some_and(|i| i.banner.starts_with(b"OpenGP180-FW"))
+                || !matches!(&snap.preset, Some(Ok(p)) if p.device_id == 0x1800)
+                || snap.scenes.is_none()
+            {
+                self.status_msg = "OpenGP180 USB needs R3 or later in PLAY. GP-150 updates are disabled.".into();
+                self.user_disconnected = true;
+                return;
+            }
+            if target.is_gp180_r4() {
+                if snap.ctrl_map.is_none() || snap.stomp_cfg.is_none() || snap.cc_maps.is_none() || snap.global.is_none() {
+                    self.status_msg = "Could not read GP-180 assignments. Reconnect USB to retry.".into();
+                    self.user_disconnected = true;
+                    return;
+                }
+                self.setlist_bank = opengp150_core::setlist::SetlistBank::empty();
+                self.gp180_saved_lists.fill(None);
+                self.setlist_name_draft.clear();
+                self.gp180_load_list = true;
+                self.setlist_edit_idx = snap.global.as_ref().unwrap().active_setlist_idx as usize;
+                self.system_tab = SystemTab::Setlists;
+            }
+            if target.is_gp180_r5() {
+                if snap.slot_long_names.is_none() || snap.lib_slots.is_none() || snap.user_fx_slots.is_none()
+                    || snap.custom_lcd_screens.iter().any(Option::is_none)
+                {
+                    self.status_msg = "Incomplete GP-180 library or LCD data. Reconnect USB before editing.".into();
+                    self.user_disconnected = true;
+                    return;
+                }
+                self.lib_kind = gp180_library(self.lib_kind);
+                self.user_fx_slots = snap.user_fx_slots.unwrap();
+                self.gp180_user_fx = None;
+                self.cab_ir_previews.fill(None);
+                self.upload_payload = None;
+                self.upload_file_path = None;
+                self.pending_sequential = None;
+                self.pending_seq_cab = None;
+            }
+            self.workspace_view = WorkspaceView::Rig;
+            self.sidebar_tab = SidebarTab::Presets;
+            self.show_sidebar = true;
+            self.ogp_missing_assets.clear();
+            self.cached_preset_names.fill(None);
+            self.deferred_drag_updates.clear();
+            self.rig_looper_open = false;
+            self.global_midi_learn_mode = false;
+        }
         self.consecutive_link_errors = 0;
         let label = target.label().to_string();
         if !target.is_virtual() && target.session_mode() == Some(0) {
@@ -2235,6 +2359,9 @@ impl OpenGp150App {
                 Ok(t) => self.custom_telemetry = Some(t),
                 Err(e) => self.status_msg = format!("Telemetry error: {e}"),
             }
+            if link.is_gp180() {
+                return;
+            }
             if let Ok(nd) = link.read_nam_diag() {
                 self.custom_nam_diag = Some(nd);
             }
@@ -2382,6 +2509,8 @@ impl OpenGp150App {
 
         if let Some(link) = self.link.as_mut() {
             let is_ble = link.is_ble();
+            let gp180 = link.is_gp180();
+            let assignments = !gp180 || link.is_gp180_r4();
             if self.custom_info.is_none() {
                 self.custom_info = link.custom_info().ok();
                 info_became_available = self.custom_info.is_some();
@@ -2406,8 +2535,12 @@ impl OpenGp150App {
                 }
                 Err(e) => {
                     self.consecutive_link_errors = self.consecutive_link_errors.saturating_add(1);
-                    let limit = if is_ble { 3 } else { 3 };
-                    if is_disconnect_err(&e) || self.consecutive_link_errors >= limit {
+                    // Do not drop the GP-180 edit buffer after a single slow
+                    // meter read. Never retry a write or swallow a closed port.
+                    if gp180 && self.consecutive_link_errors < 3 && e.starts_with("timed out waiting for ") {
+                        return;
+                    }
+                    if is_disconnect_err(&e) || self.consecutive_link_errors >= 3 {
                         let msg = format!("Hardware disconnected ({e}) — switched to Demo mode.");
                         self.disconnect_hardware();
                         self.status_msg = msg;
@@ -2450,7 +2583,7 @@ impl OpenGp150App {
                     // Scene changed on hardware: poll authoritative CMD_CUSTOM_SCENE_SYNC
                     // (active_scene + bypass_mask + effective overrides) in case an unsolicited
                     // push was missed over BLE, and refresh preset/scenes metadata.
-                    if let Ok(ev) = link.get_scene_sync() {
+                    if !gp180 && let Ok(ev) = link.get_scene_sync() {
                         let (applied, refresh_p) = Self::apply_remote_scene_sync_to(
                             &mut self.scenes,
                             &mut self.preset,
@@ -2473,7 +2606,7 @@ impl OpenGp150App {
             }
 
             let mut midi_activity_refresh = false;
-            if self.custom_info.is_some()
+            if assignments && self.custom_info.is_some()
                 && (self.sync_tick % 2 == 0
                     || matches!(
                         self.midi_learn,
@@ -2529,7 +2662,7 @@ impl OpenGp150App {
                             self.preset_dirty = false;
                             self.undo_stack.clear();
                             self.redo_stack.clear();
-                            if self.custom_info.is_some()
+                            if assignments && self.custom_info.is_some()
                                 && let Ok(m) = link.get_ctrl_map()
                             {
                                 self.ctrl_map = m;
@@ -2541,11 +2674,11 @@ impl OpenGp150App {
                             {
                                 self.scenes = sc;
                             }
-                            if let Ok((fs_mode, stomps)) = link.get_stomp_config() {
+                            if assignments && let Ok((fs_mode, stomps)) = link.get_stomp_config() {
                                 self.global.footswitch_mode = fs_mode;
                                 self.midi_cfg.stomps = stomps;
                             }
-                            if let Ok((learn, maps)) = link.get_cc_maps() {
+                            if assignments && let Ok((learn, maps)) = link.get_cc_maps() {
                                 self.midi_learn = learn;
                                 self.midi_cfg.cc_maps = maps;
                             }
@@ -2564,7 +2697,22 @@ impl OpenGp150App {
                     ctx.request_repaint();
                 }
             }
-            if self.custom_info.is_some() {
+            if link.is_gp180_r4() && !ui_busy && (hw_state_changed || self.sync_tick % 8 == 0)
+                && let Ok(drum) = link.get_drum()
+            {
+                self.drum = drum;
+            }
+            if gp180 && !ui_busy && self.sync_tick % 16 == 0
+                && let Ok(g) = link.get_global()
+            {
+                self.global = g;
+            }
+            if link.is_gp180_r5() && !ui_busy && (hw_state_changed || self.sync_tick % 12 == 0)
+                && let Ok(diag) = link.read_nam_diag()
+            {
+                self.custom_nam_diag = Some(diag);
+            }
+            if !gp180 && self.custom_info.is_some() {
                 if self.tuner.enabled || (self.sync_tick % 3 == 0) {
                     if let Ok(t) = link.get_tuner() {
                         self.tuner = t;
@@ -2632,8 +2780,13 @@ impl OpenGp150App {
     /// "IR loader" / "NAM loader" shortcut shown inside the CAB / NAM module: pick a file, compile it,
     /// upload it to the slot chosen in the block's slot selector (or the first free one) and activate it.
     fn import_block_asset(&mut self, slot_idx: usize, cat: usize) {
+        if self.gp180_connected() && !self.gp180_r5() {
+            self.status_msg = self.gp180_scope().into();
+            return;
+        }
         let (kind, slot_param, bank, exts): (LibraryKind, usize, usize, &[&str]) = if cat == 6 {
-            (LibraryKind::CabIr, 3, CAB_IR_BANK, &["wav", "nam", "opnm"])
+            let exts: &[&str] = if self.gp180_r5() { &["wav", "nam"] } else { &["wav", "nam", "opnm"] };
+            (LibraryKind::CabIr, 3, CAB_IR_BANK, exts)
         } else {
             (LibraryKind::Nam, 6, NAM_BANK, &["nam", "namb", "opnm"])
         };
@@ -2664,14 +2817,18 @@ impl OpenGp150App {
             }
         };
         let payload = if cat == 6 {
-            let rate = if self.audio_cfg.sample_rate == 44_100 || self.preset.cab_precision_is_44k()
+            let rate = if !self.gp180_r5() && (self.audio_cfg.sample_rate == 44_100 || self.preset.cab_precision_is_44k())
             {
                 44_100
             } else {
                 48_000
             };
             if ext == "nam" || ext == "opnm" {
-                prepare_cab_nam(&raw, rate).map(|(b, _)| b)
+                prepare_cab_nam(&raw, rate).and_then(|(b, info)| {
+                    if self.gp180_r5() && info.is_opnm {
+                        Err("Use a NAM block for OPNM models. CAB accepts WAV and linear .nam IRs.".into())
+                    } else { Ok(b) }
+                })
             } else {
                 prepare_ir_wav(&raw, rate)
             }
@@ -2685,13 +2842,23 @@ impl OpenGp150App {
                 return;
             }
         };
-        if let Some(link) = self.link.as_mut()
-            && let Ok(entries) = link.read_library_slots(kind)
-        {
-            self.lib_slots = entries;
+        if let Some(link) = self.link.as_mut() {
+            match link.read_library_slots(kind) {
+                Ok(entries) => self.lib_slots = entries,
+                Err(e) => {
+                    self.status_msg = e;
+                    return;
+                }
+            }
         }
         let cur = self.preset.modules[slot_idx].params[slot_param].round() as usize;
-        let slot = if (1..=bank).contains(&cur) {
+        let slot = if self.gp180_r5() {
+            let Some(free) = self.lib_slots.iter().find(|s| !s.occupied) else {
+                self.status_msg = "No free slot. Select a slot to replace in Vault.".into();
+                return;
+            };
+            free.index as usize
+        } else if (1..=bank).contains(&cur) {
             cur - 1
         } else {
             (0..bank)
@@ -2699,6 +2866,9 @@ impl OpenGp150App {
                 .unwrap_or(0)
         };
         self.lib_kind = kind;
+        self.upload_payload = None;
+        self.upload_file_path = None;
+        self.pending_sequential = None;
         self.upload_slot = slot as u16;
         if self.link.is_some() {
             self.start_lib_upload(kind, slot as u16, stem, payload, LibUploadPost::BlockImport);
@@ -3271,6 +3441,7 @@ impl eframe::App for OpenGp150App {
                     let (badge_col, badge_txt) = match &self.link {
                         _ if self.fw_flash_rx.is_some() => (pal.warn, "FLASHING FW"),
                         Some(TargetLink::Virtual(_)) => (pal.ok, "VIRTUAL FW"),
+                        Some(l) if l.is_gp180() => (pal.ok, "OPENGP180 USB"),
                         Some(TargetLink::Hardware(l)) if l.is_ble() => {
                             (pal.accent, "GP-150 BLE")
                         }
@@ -3339,6 +3510,15 @@ impl eframe::App for OpenGp150App {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(pal.canvas).inner_margin(Margin::same(12)))
             .show(ctx, |ui| match self.workspace_view {
+                view if view != WorkspaceView::Rig && self.gp180_connected()
+                    && !(self.gp180_r5() && view == WorkspaceView::Vault)
+                    && !(self.gp180_r4() && matches!(view, WorkspaceView::Stomps | WorkspaceView::MidiMap | WorkspaceView::System)) => {
+                    ui.heading("OpenGP180 USB");
+                    ui.label(self.gp180_scope());
+                    if ui.button("Back to Rig").clicked() {
+                        self.workspace_view = WorkspaceView::Rig;
+                    }
+                }
                 WorkspaceView::Rig => {
                     self.render_signal_chain(ui, pal);
                     ui.add_space(10.0);
@@ -3404,9 +3584,13 @@ impl eframe::App for OpenGp150App {
                         .stroke(Stroke::new(1.0_f32, pal.border))
                         .show(ui, |ui| {
                             ui.set_min_size(ui.available_size());
+                            let r4 = self.gp180_r4();
+                            if r4 && !matches!(self.system_tab, SystemTab::Global | SystemTab::Setlists | SystemTab::CtrlMap | SystemTab::SysExLog) {
+                                self.system_tab = SystemTab::Setlists;
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 for (tab, lbl) in [
-                                    (SystemTab::Global, "Global & EXP"),
+                                    (SystemTab::Global, if r4 { "MIDI Settings" } else { "Global & EXP" }),
                                     (SystemTab::GlobalEq, "Global EQ"),
                                     (SystemTab::TunerDrum, "Tuner & Drum"),
                                     (SystemTab::Setlists, "Setlists"),
@@ -3415,11 +3599,25 @@ impl eframe::App for OpenGp150App {
                                     (SystemTab::Firmware, "Firmware (.bin)"),
                                     (SystemTab::SysExLog, "SysEx Trace"),
                                 ] {
-                                    ui.selectable_value(&mut self.system_tab, tab, lbl);
+                                    if !r4 || matches!(tab, SystemTab::Global | SystemTab::Setlists | SystemTab::CtrlMap | SystemTab::SysExLog) {
+                                        ui.selectable_value(&mut self.system_tab, tab, lbl);
+                                    }
                                 }
                             });
                             ui.separator();
                             match self.system_tab {
+                                SystemTab::Global if r4 => {
+                                    egui::ScrollArea::vertical().show(ui, |ui| {
+                                        if self.gp180_r5() && ui.checkbox(&mut self.global.auto_save_preset, "Auto Save preset").changed() {
+                                            self.sync_global();
+                                        }
+                                        let mut collapsed = self.global_collapsed[1];
+                                        if self.render_global_card_control(ui, pal, &mut collapsed) {
+                                            self.sync_global();
+                                        }
+                                        self.global_collapsed[1] = collapsed;
+                                    });
+                                }
                                 SystemTab::Global => self.render_global_tab(ui, pal),
                                 SystemTab::GlobalEq => self.render_global_eq_tab(ui, pal),
                                 SystemTab::TunerDrum => self.render_tuner_drum_tab(ui, pal),
@@ -3518,7 +3716,9 @@ impl OpenGp150App {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
-                        "Copy this portable OGP1: code to share your preset, scenes, MIDI & EXP map, or paste a code below and click Apply.",
+                        if self.gp180_connected() { self.gp180_scope() } else {
+                            "Copy this portable OGP1: code to share your preset, scenes, MIDI & EXP map, or paste a code below and click Apply."
+                        },
                     )
                     .small()
                     .color(pal.muted),
@@ -3552,22 +3752,19 @@ impl OpenGp150App {
                                     self.cab_slot_names.iter().map(|s| s.0).collect();
                                 self.ogp_missing_assets =
                                     payload.check_missing_assets(&nam_occ, &ir_occ);
-                                self.apply_ogp_payload(&payload);
-                                close_now = true;
-                                self.status_msg = "Applied OGP1: share code.".to_string();
+                                close_now = self.apply_ogp_payload(&payload);
                             }
                             Err(e) => self.status_msg = format!("OGP1 decode failed: {e}"),
                         }
                     }
-                    if ui.button("Copy Code").clicked() {
-                        if self.ogp_share_code_buf.trim().is_empty() {
-                            self.ogp_share_code_buf = self.build_ogp_share_code();
-                        }
+                    if ui.button("Copy Code").clicked()
+                        && (!self.ogp_share_code_buf.trim().is_empty() || self.refresh_ogp_share_code())
+                    {
                         ui.ctx().copy_text(self.ogp_share_code_buf.clone());
                         self.status_msg = "Copied OGP1: share code to clipboard.".to_string();
                     }
                     if ui.button("Refresh from Current Preset").clicked() {
-                        self.ogp_share_code_buf = self.build_ogp_share_code();
+                        self.refresh_ogp_share_code();
                     }
                     if ui.button("Close (Esc)").clicked() {
                         close_now = true;
@@ -3998,7 +4195,7 @@ impl OpenGp150App {
                     self.theme = ThemeKind::DarkStudio;
                     self.workspace_view = WorkspaceView::Rig;
                     self.show_sidebar = true;
-                    self.ogp_share_code_buf = self.build_ogp_share_code();
+                    self.refresh_ogp_share_code();
                     self.ogp_share_code_open = true;
                 }
                 _ => {
@@ -4395,7 +4592,7 @@ impl OpenGp150App {
                     ui.separator();
 
                     // 4. Compact BT pill + Connection menu
-                    if self.custom_info.is_some() {
+                    if self.custom_info.is_some() && !self.gp180_connected() {
                         let bt_btn = egui::Button::new(
                             RichText::new("BT")
                                 .small()
@@ -4482,6 +4679,7 @@ impl OpenGp150App {
 
                     let (conn_txt, conn_col, conn_live) = match &self.link {
                         Some(TargetLink::Hardware(l)) if l.is_ble() => ("BLE", pal.accent, true),
+                        Some(l) if l.is_gp180() => ("GP-180", pal.ok, true),
                         Some(TargetLink::Hardware(_)) if self.custom_info.is_some() => ("GP-150", pal.ok, true),
                         Some(TargetLink::Hardware(l)) if l.session_mode == Some(0) => ("DFU", pal.warn, true),
                         Some(TargetLink::Hardware(_)) => ("USB", pal.ok, true),
@@ -4537,6 +4735,9 @@ impl OpenGp150App {
                         (WorkspaceView::Inspector, "Circuit Inspector"),
                         (WorkspaceView::System, "System"),
                     ] {
+                        if self.gp180_r4() && (view == WorkspaceView::Inspector || (!self.gp180_r5() && view == WorkspaceView::Vault)) {
+                            continue;
+                        }
                         let active = self.workspace_view == view;
                         let font = egui::FontId::new(
                             13.0,
@@ -4635,7 +4836,9 @@ impl OpenGp150App {
                         } else {
                             for p in &self.ports {
                                 let sel = self.selected_port.as_deref() == Some(p.display_name.as_str());
-                                let label = if p.is_gp150 {
+                                let label = if crate::link::gp180_port(&p.display_name) {
+                                    format!("[GP-180] {}", p.display_name)
+                                } else if p.is_gp150 {
                                     format!("[GP-150] {}", p.display_name)
                                 } else {
                                     p.display_name.clone()
@@ -4745,7 +4948,7 @@ impl OpenGp150App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("IR Precision").small().strong().color(pal.muted));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.add_enabled_ui(self.ir_cfg_rx.is_none(), |ui| {
+                                ui.add_enabled_ui(self.ir_cfg_rx.is_none() && !self.gp180_connected(), |ui| {
                                     if segmented_control(
                                         ui,
                                         "pop_ir_sr",
@@ -4863,6 +5066,11 @@ impl OpenGp150App {
     }
 
     fn render_left_sidebar(&mut self, ui: &mut Ui, pal: Palette) {
+        let gp180 = self.gp180_connected();
+        if gp180 {
+            ui.label(RichText::new(self.gp180_scope()).small().color(pal.muted));
+            ui.label(if self.global.auto_save_preset { "Auto Save ON" } else { "Auto Save OFF" });
+        }
         ui.horizontal(|ui| {
             for (tab, lbl) in [
                 (SidebarTab::Presets, "Presets"),
@@ -4886,7 +5094,7 @@ impl OpenGp150App {
             SidebarTab::Presets => {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.preset_search)
-                        .hint_text("Filter P001..P199 or name...")
+                        .hint_text("Filter P001..P099 or name...")
                         .desired_width(f32::INFINITY),
                 );
                 ui.add_space(4.0);
@@ -4900,7 +5108,7 @@ impl OpenGp150App {
                             .min(PRESET_SLOT_MAX);
                         self.save_current_preset(Some(next_s));
                     }
-                    if ui.small_button("Import").clicked()
+                    if !gp180 && ui.small_button("Import").clicked()
                         && let Some(path) = rfd::FileDialog::new()
                             .add_filter("GP-150 Preset", &["bin", "prst"])
                             .pick_file()
@@ -4925,7 +5133,7 @@ impl OpenGp150App {
                             .set_file_name(format!("{}.bin", self.preset.name.replace(' ', "_")))
                             .save_file()
                     {
-                        match fs::write(&path, self.preset.to_bytes()) {
+                        match fs::write(&path, self.ogp_preset_bytes()) {
                             Ok(()) => {
                                 self.status_msg =
                                     format!("Exported {PRESET_LEN} B to {}", path.display())
@@ -4941,21 +5149,11 @@ impl OpenGp150App {
                             .set_file_name(format!("{}.ogp", self.preset.name.replace(' ', "_")))
                             .save_file()
                     {
-                        let p_raw = self.preset.to_bytes();
-                        let mut p_arr = [0u8; PRESET_LEN];
-                        if p_raw.len() == PRESET_LEN {
-                            p_arr.copy_from_slice(&p_raw);
-                        }
-                        let payload = crate::ogp_bundle::OgpSharePayload {
-                            version: crate::ogp_bundle::OGP_BUNDLE_VERSION,
-                            preset: p_arr,
-                            ctrl_map: self.ctrl_map,
-                            midi_cfg: self.midi_cfg,
-                            scenes: self.scenes,
-                            scene_led_colors: self.global.scene_led_colors,
-                        };
-                        let bundle = crate::ogp_bundle::OgpBundle::from_payload(payload);
-                        match fs::write(&path, bundle.to_json()) {
+                        let export = self.ogp_payload().and_then(|payload| {
+                            let bundle = crate::ogp_bundle::OgpBundle::from_payload(payload);
+                            fs::write(&path, bundle.to_json()).map_err(|e| e.to_string())
+                        });
+                        match export {
                             Ok(()) => self.status_msg = format!("Exported .ogp to {}", path.display()),
                             Err(e) => self.status_msg = format!(".ogp export failed: {e}"),
                         }
@@ -4974,7 +5172,6 @@ impl OpenGp150App {
                                 let ir_occ: Vec<bool> = self.cab_slot_names.iter().map(|s| s.0).collect();
                                 self.ogp_missing_assets = bundle.check_missing_assets(&nam_occ, &ir_occ);
                                 self.apply_ogp_payload(&bundle.payload);
-                                self.status_msg = format!("Imported .ogp bundle {}", path.display());
                             }
                             Err(e) => self.status_msg = format!(".ogp import failed: {e}"),
                         }
@@ -4984,10 +5181,10 @@ impl OpenGp150App {
                         .on_hover_text("Copy portable OGP1: share code to clipboard")
                         .clicked()
                     {
-                        let code = self.build_ogp_share_code();
-                        ui.ctx().copy_text(code.clone());
-                        self.ogp_share_code_buf = code;
-                        self.status_msg = "Copied OGP1: share code to clipboard.".to_string();
+                        if self.refresh_ogp_share_code() {
+                            ui.ctx().copy_text(self.ogp_share_code_buf.clone());
+                            self.status_msg = "Copied OGP1: share code to clipboard.".to_string();
+                        }
                     }
                     if ui
                         .small_button("Paste OGP1")
@@ -4995,11 +5192,14 @@ impl OpenGp150App {
                         .clicked()
                     {
                         if self.ogp_share_code_buf.trim().is_empty() {
-                            self.ogp_share_code_buf = self.build_ogp_share_code();
+                            self.refresh_ogp_share_code();
                         }
                         self.ogp_share_code_open = !self.ogp_share_code_open;
                     }
                 });
+                if gp180 {
+                    ui.label(RichText::new("Use .ogp for presets and scenes. Custom IR/NAM libraries are not transferred.").small().color(pal.muted));
+                }
                 if !self.ogp_missing_assets.is_empty() {
                     Frame::new()
                         .fill(pal.warn.linear_multiply(0.18))
@@ -5264,7 +5464,7 @@ impl OpenGp150App {
                     .fill(if self.rig_looper_open { pal.accent } else { pal.card_alt })
                     .stroke(Stroke::new(1.0_f32, if self.rig_looper_open { pal.accent } else { pal.border }))
                     .corner_radius(CornerRadius::same(5));
-                    if ui.add(lp_btn).on_hover_text("Toggle Looper & Scene tools drawer").clicked() {
+                    if !self.gp180_connected() && ui.add(lp_btn).on_hover_text("Toggle Looper & Scene tools drawer").clicked() {
                         self.rig_looper_open = !self.rig_looper_open;
                     }
                     if let Some(tel) = self.custom_telemetry {
@@ -5275,39 +5475,46 @@ impl OpenGp150App {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let hw_popup_id = egui::Id::new("opengp150_hw_knobs_popup_open");
-                        let mut hw_open = ui
-                            .ctx()
-                            .data(|d| d.get_temp::<bool>(hw_popup_id).unwrap_or(false));
-                        if ui
-                            .selectable_label(hw_open, RichText::new("LCD Maker").small().strong())
-                            .on_hover_text("Customize K1 / K2 / K3 quick knobs & open Custom LCD GUI Maker")
-                            .clicked()
-                        {
-                            hw_open = !hw_open;
+                        if self.gp180_r5() {
+                            if ui.small_button("LCD Maker").clicked() {
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("opengp150_lcd_maker_open"), true));
+                            }
+                        } else if !self.gp180_connected() {
+                            let hw_popup_id = egui::Id::new("opengp150_hw_knobs_popup_open");
+                            let mut hw_open = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<bool>(hw_popup_id).unwrap_or(false));
+                            if ui
+                                .selectable_label(hw_open, RichText::new("LCD Maker").small().strong())
+                                .on_hover_text("Customize K1 / K2 / K3 quick knobs & open Custom LCD GUI Maker")
+                                .clicked()
+                            {
+                                hw_open = !hw_open;
+                            }
+                            ui.ctx().data_mut(|d| d.insert_temp(hw_popup_id, hw_open));
                         }
-                        ui.ctx().data_mut(|d| d.insert_temp(hw_popup_id, hw_open));
+                        if !self.gp180_connected() || self.gp180_r4() {
+                            let learn_btn = egui::Button::new(
+                                RichText::new("MIDI Learn")
+                                    .small()
+                                    .strong()
+                                    .color(if self.global_midi_learn_mode {
+                                        wcag_contrast_fg(pal.warn)
+                                    } else {
+                                        pal.muted
+                                    }),
+                            )
+                            .fill(if self.global_midi_learn_mode { pal.warn } else { pal.card_alt })
+                            .corner_radius(CornerRadius::same(5));
+                            if ui
+                                .add(learn_btn)
+                                .on_hover_text("Show MIDI Learn controls on every parameter knob (or right-click any knob)")
+                                .clicked()
+                            {
+                                self.global_midi_learn_mode = !self.global_midi_learn_mode;
+                            }
 
-                        let learn_btn = egui::Button::new(
-                            RichText::new("MIDI Learn")
-                                .small()
-                                .strong()
-                                .color(if self.global_midi_learn_mode {
-                                    wcag_contrast_fg(pal.warn)
-                                } else {
-                                    pal.muted
-                                }),
-                        )
-                        .fill(if self.global_midi_learn_mode { pal.warn } else { pal.card_alt })
-                        .corner_radius(CornerRadius::same(5));
-                        if ui
-                            .add(learn_btn)
-                            .on_hover_text("Show MIDI Learn controls on every parameter knob (or right-click any knob)")
-                            .clicked()
-                        {
-                            self.global_midi_learn_mode = !self.global_midi_learn_mode;
                         }
-
                         let sel_slot = self.selected_slot_idx.min(11);
                         let sel_pos = self
                             .preset
@@ -5333,7 +5540,7 @@ impl OpenGp150App {
                 let mut hw_open = ui
                     .ctx()
                     .data(|d| d.get_temp::<bool>(hw_popup_id).unwrap_or(false));
-                if hw_open {
+                if hw_open && !self.gp180_connected() {
                     let mut qk_changed = false;
                     ui.add_space(4.0);
                     Frame::new()
@@ -5641,6 +5848,11 @@ impl OpenGp150App {
                                 "Empty".to_string()
                             } else if opengp150_core::is_amp_mix_effect(mod_state.effect_id, slot_idx) {
                                 "Amp Mix".to_string()
+                            } else if self.gp180_r5() && let Some(i) = opengp150_core::user_fx_slot_from_id(mod_state.effect_id) {
+                                self.user_fx_slots.get(i).filter(|s| s.occupied).map(|s| s.name_str().to_owned())
+                                    .unwrap_or_else(|| format!("User FX #{} (empty)", i + 1))
+                            } else if self.gp180_r5() && slot_idx == 10 && cat == 3 {
+                                "SnapTone".into()
                             } else if cat == 3 {
                                 let ns = (mod_state.params[opengp150_core::NAM_SLOT_PARAM_IDX]
                                     .clamp(1.0, NAM_BANK as f32)
@@ -6049,14 +6261,40 @@ impl OpenGp150App {
             });
     }
 
+    // Plugin IDs are not in the fixed model database. Get the actual knob
+    // labels and ranges from the pedal once when a new plugin is selected.
+    fn gp180_plugin_def(&mut self, id: u32, index: usize) -> Option<EffectDef> {
+        if let Some(fx) = self.gp180_user_fx.as_ref().filter(|fx| fx.id == id) {
+            return Some(fx.clone());
+        }
+        let info = self.user_fx_slots.get(index).filter(|s| s.occupied)?;
+        let Ok((true, _, name, params)) = self.link.as_mut()?.get_user_fx_params(index as u8) else {
+            return None;
+        };
+        if params.len() != info.param_count as usize {
+            return None;
+        }
+        let params = params.iter().enumerate().map(|(i, p)| ParamDef {
+            name: p.name_str().to_string(), low: p.min, high: p.max, default: p.default,
+            index: i as u8, step: ((p.max - p.min) / 1000.).max(0.001),
+            unit: ParamUnit::Plain, taper: opengp150_core::ParamTaper::Linear, labels: Vec::new(),
+        }).collect();
+        self.gp180_user_fx = Some(EffectDef { id, index: index as u32, native: 0, name, weight: 0., params });
+        self.gp180_user_fx.clone()
+    }
+
     fn render_module_deck(&mut self, ui: &mut Ui, pal: Palette) {
         let slot_idx = self.selected_slot_idx.min(11);
         let mod_state = self.preset.modules[slot_idx].clone();
         let is_empty = opengp150_core::is_effect_empty(mod_state.effect_id);
         let cat = effect_category_from_id(mod_state.effect_id, slot_idx);
         let slot_col = block_color(mod_state.effect_id, slot_idx);
-        let current_fx = if is_empty {
+        let user_fx = opengp150_core::user_fx_slot_from_id(mod_state.effect_id).filter(|_| self.gp180_r5());
+        let native = self.gp180_r5() && !is_empty && slot_idx == 10 && cat == 3 && user_fx.is_none();
+        let current_fx = if is_empty || native {
             None
+        } else if let Some(index) = user_fx {
+            self.gp180_plugin_def(mod_state.effect_id, index)
         } else {
             self.db
                 .locate(Some(cat), mod_state.effect_id)
@@ -6123,7 +6361,7 @@ impl OpenGp150App {
                     if picked_empty && !is_empty {
                         clear_requested = true;
                     } else if let Some(new_cat) = picked_cat
-                        && (is_empty || new_cat != cat)
+                        && (is_empty || user_fx.is_some() || new_cat != cat)
                         && let Some(group) = self.db.groups.get(new_cat)
                         && let Some(fx) = group
                             .iter()
@@ -6161,6 +6399,8 @@ impl OpenGp150App {
                                         ui.label(RichText::new(ufx_nm).strong().color(pal.text));
                                     });
                                 });
+                        } else if native {
+                            ui.label(RichText::new("Native SnapTone").strong().color(slot_col));
                         } else if cat == 3 {
                             // Show real loaded `.nam` display name + [NAM #N] badge (`1..=NAM_BANK`)
                             let ns = (mod_state.params[opengp150_core::NAM_SLOT_PARAM_IDX]
@@ -6267,18 +6507,24 @@ impl OpenGp150App {
                         }
                     }
 
-                    if let Some(fx) = &current_fx {
+                    if let Some(fx) = &current_fx && user_fx.is_none() {
                         ui.colored_label(
                             pal.muted,
                             RichText::new(format!("Est. {:.0}% DSP", fx.weight)).small(),
                         );
                     }
-                    if !is_empty && (cat == 3 || cat == 6) {
+                    if native {
+                        ui.small("Edit profile, gain and output on GP-180. Use another block for NAM.");
+                    } else if user_fx.is_some() {
+                        if current_fx.is_none() {
+                            ui.small("Missing User FX. Check the slot in Vault.");
+                        }
+                    } else if !is_empty && (cat == 3 || cat == 6) {
                         let label = if cat == 6 { "Import IR / .nam..." } else { "Import NAM (.nam)..." };
                         if ui.button(label).clicked() {
                             self.import_block_asset(slot_idx, cat);
                         }
-                    } else if !is_empty && cat == 4 {
+                    } else if !is_empty && cat == 4 && !self.gp180_connected() {
                         if ui
                             .button(RichText::new("Inspect Circuit >").color(pal.accent).strong())
                             .clicked()
@@ -6440,6 +6686,12 @@ impl OpenGp150App {
                                         &mut learn_req,
                                     );
                                 };
+                            }
+
+                            if user_fx.is_some() {
+                                let controls = fx.params.iter().collect::<Vec<_>>();
+                                emit_cards!(ui, &controls);
+                                return;
                             }
 
                             // Live Dynamics Gain Reduction meter — ONLY shown while editing Comp/NR blocks!
@@ -7146,7 +7398,7 @@ impl OpenGp150App {
                             self.peq_band_tab = peq_tab;
                             self.cab_drag_mic = cab_drag_mic;
                         });
-                    if cat == 4 && any_param_changed {
+                    if cat == 4 && any_param_changed && user_fx.is_none() {
                         self.sync_local_cab_match(slot_idx);
                     }
                     if let Some(param_idx) = learn_req {
@@ -7727,13 +7979,19 @@ impl OpenGp150App {
                                 self.global.footswitch_mode = fm;
                                 self.midi_cfg.stomps = stomps;
                             }
-                            let _ = link.set_global(&self.global);
+                            if !link.is_gp180() {
+                                let _ = link.set_global(&self.global);
+                            }
                         }
                     }
                     ui.separator();
                     if ui
                         .button("Quick Setup: 4-Switch MIDI (A-D)")
-                        .on_hover_text("SW A=Tuner CC20, SW B=Tap CC21, SW C=AMP<->NAM CC22, SW D=DLY+RVB CC23 (TRS+USB+BT)")
+                        .on_hover_text(if self.gp180_r5() {
+                            "Also remaps physical FS C (SW A) to Tuner. SW B=Tap, SW C=AMP/NAM, SW D=DLY+RVB."
+                        } else {
+                            "SW A=Tuner CC20, SW B=Tap CC21, SW C=AMP<->NAM CC22, SW D=DLY+RVB CC23 (TRS+USB+BT)"
+                        })
                         .clicked()
                     {
                         self.midi_cfg.apply_four_switch_template();
@@ -7780,7 +8038,11 @@ impl OpenGp150App {
                     });
                 });
                 ui.add_space(4.0);
-                self.render_bt_bridge_controls(ui, pal);
+                if self.gp180_r4() {
+                    ui.label(RichText::new("GP-180 uses FS A, B, C. In Stomp and Hybrid the third assignment is shared by FS C and MIDI SW A.").small().color(pal.muted));
+                } else {
+                    self.render_bt_bridge_controls(ui, pal);
+                }
                 ui.add_space(4.0);
                 self.render_midi_learn_banner(ui, pal);
                 ui.add_space(4.0);
@@ -7800,10 +8062,13 @@ impl OpenGp150App {
         let side_by_side = avail_w >= 860.0;
         let s_idx = self.selected_stomp_idx.min(STOMP_SLOT_COUNT - 1);
 
+        let gp180 = self.gp180_r4();
+        let hardware_count = if gp180 { 3 } else { 2 };
         let switch_label = |idx: usize| -> &'static str {
             match idx {
                 0 => "FS A",
                 1 => "FS B",
+                2 if gp180 => "FS C / SW A",
                 2 => "SW A",
                 3 => "SW B",
                 4 => "SW C",
@@ -7825,7 +8090,10 @@ impl OpenGp150App {
                 .stroke(Stroke::new(1.0_f32, pal.border))
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("GP-150 HARDWARE + EXTERNAL MIDI FOOTSWITCHES").small().strong().color(pal.accent));
+                    if this.gp180_r5() {
+                        ui.small("FS C defaults to Tap Tempo in new presets. Assign FS C below for Stomp / Hybrid.");
+                    }
+                    ui.label(RichText::new(if gp180 { "GP-180 HARDWARE + EXTERNAL MIDI FOOTSWITCHES" } else { "GP-150 HARDWARE + EXTERNAL MIDI FOOTSWITCHES" }).small().strong().color(pal.accent));
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         for idx in 0..STOMP_SLOT_COUNT {
@@ -7833,7 +8101,7 @@ impl OpenGp150App {
                             let active = st.enabled && ((this.midi_diag.stomp_active_mask >> idx) & 1) != 0;
                             let sel = this.selected_stomp_idx == idx;
                             let led_col = this.stomp_tile_color(&st, pal);
-                            let card_w = if idx < 2 { 114.0 } else { 98.0 };
+                            let card_w = if idx < hardware_count { 114.0 } else { 98.0 };
                             let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, 72.0), Sense::click());
                             let fill = if sel {
                                 mix_color32(pal.card, led_col, 0.22)
@@ -7870,13 +8138,13 @@ impl OpenGp150App {
                                 Align2::LEFT_TOP,
                                 switch_label(idx),
                                 egui::FontId::proportional(12.5),
-                                if idx < 2 && !active && !sel { pal.warn } else { tile_fg },
+                                if idx < hardware_count && !active && !sel { pal.warn } else { tile_fg },
                             );
-                            let trig_badge = if st.trigger_kind == 0 && idx < 2 {
+                            let trig_badge = if st.trigger_kind == 0 && idx < hardware_count {
                                 "HW FS".to_string()
                             } else if st.trigger_kind == 2 {
                                 format!("N#{}", st.trigger_num)
-                            } else if idx == 2 || idx == 3 {
+                            } else if !gp180 && (idx == 2 || idx == 3) {
                                 format!("CC#{}·TRS", st.trigger_num)
                             } else {
                                 format!("CC#{}", st.trigger_num)
@@ -7955,7 +8223,7 @@ impl OpenGp150App {
                                 _ => "MIDI CC",
                             })
                             .show_ui(ui, |ui| {
-                                if s_idx < 2 {
+                                if s_idx < hardware_count {
                                     ui.selectable_value(&mut st.trigger_kind, 0, "HW Footswitch");
                                 }
                                 ui.selectable_value(&mut st.trigger_kind, 1, "MIDI CC");
@@ -7966,7 +8234,7 @@ impl OpenGp150App {
                             ui.add(egui::DragValue::new(&mut st.trigger_num).range(0..=127));
                             ui.label("Ch (0=Omni):");
                             ui.add(egui::DragValue::new(&mut st.midi_ch).range(0..=16));
-                        } else if s_idx == 2 || s_idx == 3 {
+                        } else if !gp180 && (s_idx == 2 || s_idx == 3) {
                             ui.label(RichText::new("Also accepts Ext TRS FS").small().color(pal.muted));
                         }
                     });
@@ -8285,6 +8553,8 @@ impl OpenGp150App {
     }
 
     fn render_list_stomps_workspace(&mut self, ui: &mut Ui, pal: Palette) {
+                let gp180 = self.gp180_r4();
+                let hardware_count = if gp180 { 3 } else { 2 };
                 // Responsive Studio Grid stomp tile grid (4 / 3 / 2 columns, zero right-edge clip or overlap)
                 let avail_w = ui.available_width().max(300.0);
                 let (cols, card_w) = compute_stomp_grid_layout(avail_w);
@@ -8341,6 +8611,7 @@ impl OpenGp150App {
                                             let slot_tag = match idx {
                                                 0 => "FS A".to_string(),
                                                 1 => "FS B".to_string(),
+                                                2 if gp180 => "FS C / SW A".to_string(),
                                                 n => format!("MIDI M{:02}", n + 1),
                                             };
                                             ui.label(
@@ -8390,7 +8661,7 @@ impl OpenGp150App {
                                                     .color(if active { pal.text } else { pal.muted }),
                                             );
                                         });
-                                        let trig_txt = if st.trigger_kind == 0 && idx < 2 {
+                                        let trig_txt = if st.trigger_kind == 0 && idx < hardware_count {
                                             "HW Sw".to_string()
                                         } else if st.trigger_kind == 2 {
                                             format!("Note #{}", st.trigger_num)
@@ -8456,6 +8727,7 @@ impl OpenGp150App {
                             let name = match s_idx {
                                 0 => "Edit Onboard FS A",
                                 1 => "Edit Onboard FS B",
+                                2 if gp180 => "Edit FS C / MIDI SW A",
                                 _ => "Edit External MIDI Stomp",
                             };
                             ui.label(
@@ -8478,7 +8750,7 @@ impl OpenGp150App {
                                     _ => "MIDI CC",
                                 })
                                 .show_ui(ui, |ui| {
-                                    if s_idx < 2 {
+                                    if s_idx < hardware_count {
                                         ui.selectable_value(&mut st.trigger_kind, 0, "HW Footswitch");
                                     }
                                     ui.selectable_value(&mut st.trigger_kind, 1, "MIDI CC");
@@ -9326,12 +9598,15 @@ impl OpenGp150App {
     }
 
     fn render_library_tab(&mut self, ui: &mut Ui, pal: Palette) {
+        let r5 = self.gp180_r5();
         let prev_kind = self.lib_kind;
         let mut read_slots_now = false;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.lib_kind, LibraryKind::CabIr, "Cabinet IR");
             ui.selectable_value(&mut self.lib_kind, LibraryKind::Nam, "NAM A2 Lite");
-            ui.selectable_value(&mut self.lib_kind, LibraryKind::Alt, "Whitebox FX");
+            if !r5 {
+                ui.selectable_value(&mut self.lib_kind, LibraryKind::Alt, "Whitebox FX");
+            }
             if ui.button("Read Pedal Slots").clicked() {
                 if self.link.is_some() {
                     read_slots_now = true;
@@ -9340,6 +9615,12 @@ impl OpenGp150App {
                 }
             }
         });
+        if self.lib_kind != prev_kind {
+            self.upload_payload = None;
+            self.upload_file_path = None;
+            self.pending_sequential = None;
+            self.lib_slots.clear();
+        }
         if self.link.is_some() && (self.lib_kind != prev_kind || self.lib_slots.is_empty()) {
             read_slots_now = true;
         }
@@ -9353,6 +9634,9 @@ impl OpenGp150App {
             }
         }
 
+        if r5 && read_slots_now {
+            self.refresh_slot_names();
+        }
         let max_bank_slot: u16 = match self.lib_kind {
             LibraryKind::Nam => (NAM_BANK - 1) as u16,
             LibraryKind::CabIr => (CAB_IR_BANK - 1) as u16,
@@ -9398,10 +9682,15 @@ impl OpenGp150App {
             );
         });
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Pick WAV / NAM / AMP / WBX...").clicked() {
+            let (prompt, filter, extensions): (_, _, &[&str]) = if r5 {
+                ("Pick WAV / NAM...", "IR / NAM", &["wav", "nam", "namb", "opnm"])
+            } else {
+                ("Pick WAV / NAM / AMP / WBX...", "IR / NAM / Whitebox Netlist", &["wav", "nam", "amp", "txt", "wbx", "json"])
+            };
+            if ui.button(prompt).clicked() {
                 if let Some(path) = self
                     .file_dialog()
-                    .add_filter("IR / NAM / Whitebox Netlist", &["wav", "nam", "amp", "txt", "wbx", "json"])
+                    .add_filter(filter, extensions)
                     .pick_file()
                 {
                     self.remember_dir(&path);
@@ -9418,14 +9707,16 @@ impl OpenGp150App {
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    let target_rate = if self.audio_cfg.sample_rate == 44_100
-                        || self.preset.cab_precision_is_44k()
+                    let target_rate = if !r5 && (self.audio_cfg.sample_rate == 44_100
+                        || self.preset.cab_precision_is_44k())
                     {
                         44_100
                     } else {
                         48_000
                     };
                     self.pending_sequential = None;
+                    self.upload_payload = None;
+                    self.upload_file_path = None;
                     let bytes = fs::read(&path);
                     match bytes {
                         Ok(raw) if ext == "wav" => match prepare_ir_wav(&raw, target_rate) {
@@ -9444,7 +9735,7 @@ impl OpenGp150App {
                             }
                             Err(e) => self.status_msg = format!("WAV IR error: {e}"),
                         },
-                        Ok(raw) if matches!(ext.as_str(), "wbx" | "json" | "amp" | "txt") => {
+                        Ok(raw) if !r5 && matches!(ext.as_str(), "wbx" | "json" | "amp" | "txt") => {
                             match prepare_whitebox_effect(&raw) {
                                 Ok(wb_buf) => {
                                     self.lib_kind = LibraryKind::Alt;
@@ -9454,6 +9745,18 @@ impl OpenGp150App {
                                     self.status_msg = "Compiled Whitebox Netlist -> OWBX payload.".to_string();
                                 }
                                 Err(e) => self.status_msg = format!("Whitebox load error: {e}"),
+                            }
+                        }
+                        Ok(raw) if r5 && (raw.starts_with(b"OPNM") || raw.starts_with(b"BMAN") || ext == "namb") => {
+                            match prepare_nam_a2_lite(&raw) {
+                                Ok((bytes, info)) => {
+                                    self.lib_kind = LibraryKind::Nam;
+                                    self.upload_name = stem;
+                                    self.upload_file_path = Some(path);
+                                    self.upload_payload = Some(bytes);
+                                    self.status_msg = format!("Prepared {} for a NAM slot.", info.architecture);
+                                }
+                                Err(e) => self.status_msg = format!("NAM error: {e}"),
                             }
                         }
                         Ok(raw) => match parse_sequential_nam(&raw, target_rate) {
@@ -9477,7 +9780,7 @@ impl OpenGp150App {
                                             .map(|s| s.eq_ignore_ascii_case("Linear"))
                                     })
                                     .unwrap_or(false);
-                                if self.lib_kind == LibraryKind::CabIr || is_linear {
+                                if (!r5 && self.lib_kind == LibraryKind::CabIr) || is_linear {
                                     match prepare_cab_nam(&raw, target_rate) {
                                         Ok((cab_buf, info)) => {
                                             self.lib_kind = LibraryKind::CabIr;
@@ -9492,7 +9795,7 @@ impl OpenGp150App {
                                                 self.cab_ir_previews[idx] =
                                                     Some(compute_ir_preview_curve(&cab_buf));
                                             }
-                                            if info.out_channels == 2 {
+                                            if !r5 && info.out_channels == 2 {
                                                 let cab_slot = self
                                                     .preset
                                                     .modules
@@ -9549,7 +9852,12 @@ impl OpenGp150App {
                 }
             }
 
-            let ready = self.upload_payload.is_some();
+            if self.lib_kind != prev_kind {
+                self.lib_slots.clear();
+                ui.ctx().request_repaint();
+                return;
+            }
+            let ready = self.upload_payload.is_some() && (!r5 || !self.lib_slots.is_empty());
             ui.add_enabled_ui(ready, |ui| {
                 if ui.button("Upload to Slot").clicked()
                     && let Some(payload) = self.upload_payload.clone()
@@ -9578,6 +9886,39 @@ impl OpenGp150App {
             });
         });
 
+        if r5 {
+            let slot = self.upload_slot;
+            let kind = self.lib_kind;
+            let confirm_id = egui::Id::new(("gp180_clear", kind.read_cmd(), slot));
+            if self.lib_slots.get(slot as usize).is_some_and(|s| s.occupied) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(format!("User {} is in use. Replacing or clearing it affects all presets using this slot.", slot + 1));
+                    if ui.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false) {
+                        let clear = ui.button("Confirm clear").clicked();
+                        if clear || ui.button("Cancel").clicked() {
+                            ui.data_mut(|d| d.remove::<bool>(confirm_id));
+                        }
+                        if clear && let Some(link) = self.link.as_mut() {
+                            match link.clear_gp180_slot(kind, slot) {
+                                Ok(()) => {
+                                    self.lib_slots.clear();
+                                    if kind == LibraryKind::CabIr {
+                                        self.cab_ir_previews[slot as usize] = None;
+                                    }
+                                    self.refresh_slot_names();
+                                    self.status_msg = format!("Cleared {} User {}.", kind.label(), slot + 1);
+                                }
+                                Err(e) => self.status_msg = e,
+                            }
+                        }
+                    } else if ui.button("Clear slot...").clicked() {
+                        ui.data_mut(|d| d.insert_temp(confirm_id, true));
+                    }
+                });
+            } else {
+                ui.small("Uploading does not change the active preset. Select the user slot in Rig to use it.");
+            }
+        }
         if let Some(seq) = self.pending_sequential.clone() {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -9602,8 +9943,15 @@ impl OpenGp150App {
                         .modules
                         .get(cab_idx)
                         .map(|m| m.params[opengp150_core::CAB_IR_SLOT_PARAM_IDX].round() as usize)
-                        .and_then(|v| (1..=CAB_IR_BANK).contains(&v).then_some(v - 1))
+                        .and_then(|v| (1..=CAB_IR_BANK).contains(&v).then(|| v - 1))
                         .unwrap_or(0)) as u16;
+                    let cab_slot = if r5 {
+                        let Some(free) = self.cab_slot_names.iter().position(|p| !p.0) else {
+                            self.status_msg = "Free a cabinet IR slot before uploading both layers.".into();
+                            return;
+                        };
+                        free as u16
+                    } else { cab_slot };
                     let nam_nm = self.upload_name.clone();
                     let cab_nm = format!("{}_Cab", self.upload_name);
                     let is_stereo = seq.stage1_summary.out_channels == 2;
@@ -9766,6 +10114,9 @@ impl OpenGp150App {
     }
 
     fn render_user_fx_section(&mut self, ui: &mut Ui, pal: Palette) {
+        if self.gp180_r5() {
+            ui.small("Only upload .ogfx files from trusted sources. These plugins run native code on the pedal.");
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("CUSTOM C/C++ FX PLUGINS (.ogfx)").strong().color(pal.accent));
             if ui.button("Refresh FX").clicked()
@@ -9774,6 +10125,7 @@ impl OpenGp150App {
                 match link.list_user_fx() {
                     Ok(list) => {
                         self.user_fx_slots = list;
+                        self.gp180_user_fx = None;
                         self.status_msg = "Refreshed 8 User FX slots.".to_string();
                     }
                     Err(e) => self.status_msg = format!("User FX list failed: {e}"),
@@ -9816,11 +10168,15 @@ impl OpenGp150App {
             {
                 match std::fs::read(&path) {
                     Ok(mut bytes) => {
-                        let _ = crate::user_fx_pack::reclassify_ogfx_bytes(&mut bytes, self.user_fx_upload_cat);
+                        if let Err(e) = crate::user_fx_pack::reclassify_ogfx_bytes(&mut bytes, self.user_fx_upload_cat) {
+                            self.status_msg = format!("Invalid FX package: {e}");
+                            return;
+                        }
                         if let Some(link) = self.link.as_mut() {
                             let s = self.user_fx_upload_slot;
                             match link.upload_user_fx(s as u16, &bytes, |_, _| {}) {
                                 Ok(()) => {
+                                    self.gp180_user_fx = None;
                                     if let Ok(list) = link.list_user_fx() {
                                         self.user_fx_slots = list;
                                     }
@@ -9910,6 +10266,7 @@ impl OpenGp150App {
         {
             match link.classify_user_fx(slot, cat) {
                 Ok(sum) => {
+                    self.gp180_user_fx = None;
                     if let Some(dst) = self.user_fx_slots.get_mut(slot as usize) {
                         *dst = sum;
                     }
@@ -9929,6 +10286,8 @@ impl OpenGp150App {
                 Ok(_) => {
                     if let Ok(p) = link.read_preset(None) {
                         self.preset = p;
+                        self.preset_dirty = true;
+                        self.last_ui_edit_at = Some(std::time::Instant::now());
                     }
                     self.status_msg = format!("Assigned FX #{} to chain slot {}.", slot + 1, ch + 1);
                 }
@@ -9940,6 +10299,7 @@ impl OpenGp150App {
         {
             match link.delete_user_fx(slot) {
                 Ok(sum) => {
+                    self.gp180_user_fx = None;
                     if let Some(dst) = self.user_fx_slots.get_mut(slot as usize) {
                         *dst = sum;
                     }
@@ -11315,7 +11675,7 @@ impl OpenGp150App {
     }
 
     fn installed_fw_version(&self) -> Option<String> {
-        if self.link.is_none() {
+        if self.link.is_none() || self.gp180_connected() {
             return None;
         }
         self.custom_info
@@ -11369,6 +11729,10 @@ impl OpenGp150App {
     }
 
     fn start_ota_check_with_mode(&mut self, silent: bool) {
+        if self.gp180_connected() {
+            self.status_msg = self.gp180_scope().into();
+            return;
+        }
         if self.ota_rx.is_some() || self.fw_flash_rx.is_some() {
             return;
         }
@@ -11424,6 +11788,10 @@ impl OpenGp150App {
     }
 
     fn start_ota_update(&mut self) {
+        if self.gp180_connected() {
+            self.status_msg = self.gp180_scope().into();
+            return;
+        }
         if self.ota_rx.is_some() || self.fw_flash_rx.is_some() {
             return;
         }
@@ -12210,9 +12578,16 @@ impl OpenGp150App {
                 && matches!(kind, LibraryKind::Nam | LibraryKind::CabIr)
             {
                 let kind_code = u8::from(kind == LibraryKind::CabIr);
-                let _ = link.write_slot_long_name(kind_code, slot as u8, &name);
+                if let Err(e) = link.write_slot_long_name(kind_code, slot as u8, &name)
+                    && link.is_gp180_r5()
+                {
+                    self.lib_slots.clear();
+                    self.refresh_slot_names();
+                    self.status_msg = format!("File uploaded, display name unconfirmed. {e}");
+                    return;
+                }
             }
-            if post == LibUploadPost::SequentialCab {
+            if post == LibUploadPost::SequentialCab && !link.is_gp180_r5() {
                 let cab_idx = self
                     .preset
                     .modules
@@ -12278,6 +12653,13 @@ impl OpenGp150App {
             return;
         }
         self.status_msg = match post {
+            LibUploadPost::BlockImport if self.gp180_r5() => format!(
+                "Uploaded '{name}'. Select {} User {} in the block to use it.", kind.label(), slot + 1
+            ),
+            LibUploadPost::SequentialCab if self.gp180_r5() => {
+                self.pending_seq_cab = None;
+                format!("Uploaded both layers. Select the NAM and Cab IR User {} in the preset.", slot + 1)
+            }
             LibUploadPost::BlockImport => format!(
                 "Imported '{name}' -> {} slot {} and activated it.",
                 kind.label(),
@@ -12454,6 +12836,10 @@ impl OpenGp150App {
     }
 
     fn flash_loaded_firmware(&mut self) {
+        if self.gp180_connected() {
+            self.status_msg = self.gp180_scope().into();
+            return;
+        }
         if self.fw_flash_rx.is_some() {
             return;
         }
@@ -13433,7 +13819,9 @@ impl OpenGp150App {
                 changed |= cc_opt_drag(ui, "In", &mut self.global.global_cc_gain, pal);
                 changed |= cc_opt_drag(ui, "Stomp", &mut self.global.global_cc_stomp_mode, pal);
             });
-            self.render_bt_bridge_controls(ui, pal);
+            if !self.gp180_connected() {
+                self.render_bt_bridge_controls(ui, pal);
+            }
             ui.add_space(4.0);
             // Compact Live MIDI Monitor chips
             let md = self.midi_diag;
@@ -13467,6 +13855,10 @@ impl OpenGp150App {
                 }
             });
 
+            if self.gp180_r4() {
+                ui.label(RichText::new("Factory keeps GP-180 bank addressing. Custom uses absolute program numbers and the preset CC assignments.").small().color(pal.muted));
+                return;
+            }
             // --- EXPRESSION (EXP 1-A / 1-B) ---
             Self::global_sub_header(ui, "EXPRESSION (EXP 1-A / 1-B)", pal);
             Self::global_setting_row(ui, "EXP/FS 6.35mm Jack", pal, |ui| {
@@ -14423,10 +14815,10 @@ impl OpenGp150App {
             Self::global_sub_header(ui, "BACKUP & TOOLS", pal);
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Copy OGP1").clicked() {
-                    let code = self.build_ogp_share_code();
-                    ui.ctx().copy_text(code.clone());
-                    self.ogp_share_code_buf = code;
-                    self.status_msg = "Copied OGP1: share code to clipboard.".to_string();
+                    if self.refresh_ogp_share_code() {
+                        ui.ctx().copy_text(self.ogp_share_code_buf.clone());
+                        self.status_msg = "Copied OGP1: share code to clipboard.".to_string();
+                    }
                 }
                 if ui.small_button("Paste OGP1").clicked() {
                     self.ogp_share_code_open = !self.ogp_share_code_open;
@@ -14448,9 +14840,9 @@ impl OpenGp150App {
                 if ui.small_button("Apply OGP1 Code").clicked() {
                     match crate::ogp_bundle::OgpSharePayload::decode_share_code(&self.ogp_share_code_buf) {
                         Ok(payload) => {
-                            self.apply_ogp_payload(&payload);
-                            self.ogp_share_code_open = false;
-                            self.status_msg = "Applied OGP1: share code.".to_string();
+                            if self.apply_ogp_payload(&payload) {
+                                self.ogp_share_code_open = false;
+                            }
                         }
                         Err(e) => self.status_msg = format!("OGP1 decode failed: {e}"),
                     }
@@ -14539,31 +14931,110 @@ impl OpenGp150App {
         changed
     }
 
-    fn build_ogp_share_code(&self) -> String {
-        let p_raw = self.preset.to_bytes();
-        let mut p_arr = [0u8; PRESET_LEN];
-        if p_raw.len() == PRESET_LEN {
-            p_arr.copy_from_slice(&p_raw);
+    fn ogp_preset_bytes(&self) -> [u8; PRESET_LEN] {
+        if self.preset.device_id == 0x1800 {
+            crate::link::gp180_preset_bytes(&self.preset, self.preset.slot)
+        } else {
+            self.preset.to_bytes()
         }
-        let payload = crate::ogp_bundle::OgpSharePayload {
-            version: crate::ogp_bundle::OGP_BUNDLE_VERSION,
-            preset: p_arr,
-            ctrl_map: self.ctrl_map,
-            midi_cfg: self.midi_cfg,
-            scenes: self.scenes,
-            scene_led_colors: self.global.scene_led_colors,
-        };
-        payload.encode_share_code()
     }
 
-    fn apply_ogp_payload(&mut self, payload: &crate::ogp_bundle::OgpSharePayload) {
-        if let Ok(p) = Preset::parse(&payload.preset) {
-            self.target_slot = normalize_preset_slot(p.slot);
-            self.name_draft = p.name.clone();
-            self.preset = p;
-            self.cache_current_preset_name();
-            self.preset_dirty = true;
+    fn ogp_payload(&mut self) -> Result<crate::ogp_bundle::OgpSharePayload, String> {
+        // Meter updates can reflect a scene's overrides. Export the base
+        // preset from hardware, never a reconstruction from the UI cache.
+        let gp180 = self.gp180_connected();
+        let (preset, scenes, ctrl_map, midi_cfg) = if let Some(link) = self.link.as_mut().filter(|l| l.is_gp180()) {
+            let (base, scenes, ctrl, midi) = link.gp180_snapshot(self.preset.slot)?;
+            (base.raw, scenes, ctrl, midi)
+        } else {
+            (self.ogp_preset_bytes(), self.scenes, self.ctrl_map, self.midi_cfg)
+        };
+        Ok(crate::ogp_bundle::OgpSharePayload {
+            version: crate::ogp_bundle::OGP_BUNDLE_VERSION,
+            preset,
+            ctrl_map,
+            midi_cfg,
+            scenes,
+            scene_led_colors: if gp180 { GlobalSettings::defaults().scene_led_colors } else { self.global.scene_led_colors },
+        })
+    }
+
+    fn refresh_ogp_share_code(&mut self) -> bool {
+        match self.ogp_payload() {
+            Ok(payload) => {
+                self.ogp_share_code_buf = payload.encode_share_code();
+                true
+            }
+            Err(e) => {
+                self.status_msg = format!("OGP1 export failed: {e}");
+                false
+            }
         }
+    }
+
+    fn apply_ogp_payload(&mut self, payload: &crate::ogp_bundle::OgpSharePayload) -> bool {
+        match self.import_ogp(payload) {
+            Ok(msg) => {
+                self.status_msg = msg;
+                true
+            }
+            Err(e) => {
+                self.status_msg = format!("Preset import failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn import_ogp(&mut self, payload: &crate::ogp_bundle::OgpSharePayload) -> Result<String, String> {
+        let p = Preset::parse(&payload.preset)?;
+        if let Some(link) = self.link.as_mut().filter(|l| l.is_gp180()) {
+            self.ogp_missing_assets.clear();
+            if link.is_gp180_r5() {
+                for (idx, m) in p.modules.iter().enumerate() {
+                    if opengp150_core::is_effect_empty(m.effect_id) { continue; }
+                    let missing = if let Some(slot) = opengp150_core::user_fx_slot_from_id(m.effect_id) {
+                        (!self.user_fx_slots.get(slot).is_some_and(|s| s.occupied))
+                            .then(|| format!("User FX #{}", slot + 1))
+                    } else {
+                        let (kind, param, names) = match opengp150_core::effect_category_from_id(m.effect_id, idx) {
+                            3 if idx != 10 => ("NAM", opengp150_core::NAM_SLOT_PARAM_IDX, &self.nam_slot_names),
+                            6 => ("Cab IR", opengp150_core::CAB_IR_SLOT_PARAM_IDX, &self.cab_slot_names),
+                            _ => continue,
+                        };
+                        let n = m.params[param].round() as usize;
+                        (n > 0 && !names.get(n - 1).is_some_and(|s| s.0)).then(|| format!("{kind} User {n}"))
+                    };
+                    if let Some(label) = missing {
+                        self.ogp_missing_assets.push(format!("{label} is empty (load in Vault)"));
+                    }
+                }
+            }
+            let expected = self.preset.slot;
+            link.apply_gp180_preset(expected, &p, payload)?;
+            self.deferred_drag_updates.clear();
+            let (current, scenes, controls, midi) = link.gp180_snapshot(expected)
+                .map_err(|e| format!("Applied to P{expected:03}, but readback failed: {e}"))?;
+            if link.is_gp180_r4() && (controls != payload.ctrl_map || midi != payload.midi_cfg) {
+                return Err(format!("Applied to P{expected:03}, but assignment readback differs. Reload to check."));
+            }
+            self.target_slot = current.slot;
+            self.name_draft = current.name.clone();
+            self.preset = current;
+            self.scenes = scenes;
+            self.ctrl_map = controls;
+            self.midi_cfg = midi;
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+            self.preset_dirty = true;
+            self.last_ui_edit_at = Some(std::time::Instant::now());
+            let next = if self.global.auto_save_preset { "Auto Save is on." } else { "Press Save to keep it." };
+            return Ok(format!("OpenGP180 P{:03} loaded. {next}", self.target_slot));
+        }
+        self.target_slot = normalize_preset_slot(p.slot);
+        self.name_draft = p.name.clone();
+        self.preset = p;
+        self.cache_current_preset_name();
+        self.preset_dirty = true;
         self.ctrl_map = payload.ctrl_map;
         self.midi_cfg = payload.midi_cfg;
         self.scenes = payload.scenes;
@@ -14590,11 +15061,84 @@ impl OpenGp150App {
         }
         self.sync_ctrl_map();
         self.sync_global();
+        Ok("Applied OGP preset.".into())
+    }
+
+    fn load_setlist(&mut self, li: usize) -> Result<(), String> {
+        let link = self.link.as_mut().ok_or("No hardware connected")?;
+        let list = link.get_setlist(li as u8)?;
+        self.setlist_name_draft = list.name_str().to_string();
+        self.setlist_bank.lists[li] = list;
+        if link.is_gp180_r4() {
+            self.gp180_saved_lists[li] = Some(list);
+        }
+        self.status_msg = format!("Loaded Setlist {} ({} songs).", li + 1, list.song_count);
+        Ok(())
+    }
+
+    fn save_setlist_edits(&mut self, li: usize) -> Result<(), String> {
+        let list = self.setlist_bank.lists[li];
+        if let Some(link) = self.link.as_mut() {
+            if link.is_gp180_r4() {
+                let saved = self.gp180_saved_lists[li].ok_or("Load this setlist before editing it.")?;
+                if link.get_setlist(li as u8)? != saved {
+                    return Err("Setlist changed on the pedal. Reload it before saving.".into());
+                }
+            }
+            link.write_setlist(li as u8, &list)?;
+            if link.is_gp180_r4() {
+                self.gp180_saved_lists[li] = Some(list);
+            }
+            self.status_msg = format!("Saved Setlist {} to pedal flash.", li + 1);
+        } else {
+            self.status_msg = "Saved Setlist locally (Demo mode).".to_string();
+        }
+        Ok(())
+    }
+
+    fn jump_setlist_song(&mut self, li: usize, j: usize) -> Result<(), String> {
+        if let Some(link) = self.link.as_mut() {
+            let list = &self.setlist_bank.lists[li];
+            if link.is_gp180_r4() {
+                if self.gp180_saved_lists[li].as_ref() != Some(list) {
+                    return Err("Save or reload your setlist edits before jumping.".into());
+                }
+                if &link.get_setlist(li as u8)? != list {
+                    return Err("Setlist changed on the pedal. Reload before jumping.".into());
+                }
+            }
+            link.select_setlist_song(li as u8, j as u8)?;
+            if link.is_gp180_r4() {
+                let slot = list.songs[j].preset_idx as u16;
+                let (current, scenes, ctrl, midi) = link.gp180_snapshot(slot)?;
+                self.drum = link.get_drum()?;
+                self.target_slot = slot;
+                self.name_draft = current.name.clone();
+                self.preset = current;
+                self.scenes = scenes;
+                self.ctrl_map = ctrl;
+                self.midi_cfg = midi;
+                self.deferred_drag_updates.clear();
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                self.preset_dirty = false;
+                self.status_msg = format!("Loaded P{slot:03}, scene {}, {} BPM.", scenes.active_scene + 1, self.drum.bpm);
+            }
+        }
+        self.global.active_setlist_idx = li as u8;
+        self.global.active_song_idx = j as u8;
+        Ok(())
     }
 
     fn render_setlists_tab(&mut self, ui: &mut Ui, pal: Palette) {
         use opengp150_core::setlist::{SETLIST_COUNT, SETLIST_MAX_SONGS, SongEntry};
         let li = self.setlist_edit_idx.min(SETLIST_COUNT - 1);
+        let r4 = self.gp180_r4();
+        if r4 && std::mem::take(&mut self.gp180_load_list)
+            && let Err(e) = self.load_setlist(li)
+        {
+            self.status_msg = format!("Setlist load failed: {e}");
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             Frame::new()
                 .fill(pal.card)
@@ -14606,8 +15150,11 @@ impl OpenGp150App {
                         ui.label(RichText::new("SETLIST & SONG MODE").strong().color(pal.accent));
                         ui.separator();
                         for i in 0..SETLIST_COUNT {
-                            if ui.selectable_label(li == i, format!("S{}", i + 1)).clicked() {
+                            let dirty = r4 && self.gp180_saved_lists[i].is_some_and(|s| s != self.setlist_bank.lists[i]);
+                            let label = format!("S{}{}", i + 1, if dirty { "*" } else { "" });
+                            if ui.selectable_label(li == i, label).clicked() {
                                 self.setlist_edit_idx = i;
+                                self.gp180_load_list = r4 && self.gp180_saved_lists[i].is_none();
                                 self.setlist_name_draft = self.setlist_bank.lists[i].name_str().to_string();
                             }
                         }
@@ -14616,6 +15163,14 @@ impl OpenGp150App {
                         }
                     });
                     ui.add_space(6.0);
+                    if r4 {
+                        if self.setlist_edit_idx != li { return; }
+                        if self.gp180_saved_lists[li].is_none() {
+                            if ui.button("Retry loading this setlist").clicked() { self.gp180_load_list = true; }
+                            return;
+                        }
+                        ui.label(RichText::new("A/B change songs. Tap C for tempo. Hold C to advance the scene. Save the list before using Jump.").small().color(pal.muted));
+                    }
                     if self.setlist_name_draft.is_empty() && self.setlist_bank.lists[li].name[0] != 0 {
                         self.setlist_name_draft = self.setlist_bank.lists[li].name_str().to_string();
                     }
@@ -14625,28 +15180,15 @@ impl OpenGp150App {
                         if r.changed() {
                             self.setlist_bank.lists[li].set_name(&self.setlist_name_draft);
                         }
-                        if ui.button("Load from Pedal").clicked() {
-                            if let Some(link) = self.link.as_mut() {
-                                match link.get_setlist(li as u8) {
-                                    Ok(sl) => {
-                                        self.setlist_name_draft = sl.name_str().to_string();
-                                        self.setlist_bank.lists[li] = sl;
-                                        self.status_msg = format!("Loaded Setlist {} ({} songs).", li + 1, sl.song_count);
-                                    }
-                                    Err(e) => self.status_msg = format!("Setlist load failed: {e}"),
-                                }
-                            }
+                        if ui.button("Load from Pedal").clicked()
+                            && let Err(e) = self.load_setlist(li)
+                        {
+                            self.status_msg = format!("Setlist load failed: {e}");
                         }
-                        if ui.button("Save to Pedal").clicked() {
-                            let sl = self.setlist_bank.lists[li];
-                            if let Some(link) = self.link.as_mut() {
-                                match link.write_setlist(li as u8, &sl) {
-                                    Ok(()) => self.status_msg = format!("Saved Setlist {} to pedal flash.", li + 1),
-                                    Err(e) => self.status_msg = format!("Setlist save failed: {e}"),
-                                }
-                            } else {
-                                self.status_msg = "Saved Setlist locally (Demo mode).".to_string();
-                            }
+                        if ui.button("Save to Pedal").clicked()
+                            && let Err(e) = self.save_setlist_edits(li)
+                        {
+                            self.status_msg = format!("Setlist save failed: {e}");
                         }
                     });
                     ui.separator();
@@ -14679,10 +15221,25 @@ impl OpenGp150App {
                     let mut jump_req: Option<usize> = None;
                     for si in 0..cnt {
                         let s = sl.songs[si];
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.monospace(format!("{:02}.", si + 1));
-                            ui.label(RichText::new(s.name_str()).strong());
-                            ui.colored_label(pal.muted, format!("P{:03}  S{}  {}", s.preset_idx, s.default_scene + 1, if s.bpm_tenths == 0 { "Preset BPM".to_string() } else { format!("{:.1} BPM", s.bpm_tenths as f32 * 0.1) }));
+                            if r4 {
+                                let mut name = s.name_str().to_string();
+                                let mut preset = s.preset_idx;
+                                let mut scene = s.default_scene + 1;
+                                let mut bpm = s.bpm_tenths as f32 / 10.;
+                                let mut changed = ui.add(egui::TextEdit::singleline(&mut name).desired_width(118.0).char_limit(16)).changed();
+                                changed |= ui.add(egui::DragValue::new(&mut preset).range(1..=99).prefix("P")).changed();
+                                changed |= ui.add(egui::DragValue::new(&mut scene).range(1..=4).prefix("S")).changed();
+                                changed |= ui.add(egui::DragValue::new(&mut bpm).range(0.0..=300.0).speed(0.1).fixed_decimals(1).suffix(" BPM"))
+                                    .on_hover_text("0 uses the preset tempo").changed();
+                                if changed {
+                                    sl.songs[si] = SongEntry::from_parts(&name, preset, scene - 1, (bpm * 10.).round() as u16);
+                                }
+                            } else {
+                                ui.label(RichText::new(s.name_str()).strong());
+                                ui.colored_label(pal.muted, format!("P{:03}  S{}  {}", s.preset_idx, s.default_scene + 1, if s.bpm_tenths == 0 { "Preset BPM".to_string() } else { format!("{:.1} BPM", s.bpm_tenths as f32 * 0.1) }));
+                            }
                             if ui.small_button("Jump").clicked() {
                                 jump_req = Some(si);
                             }
@@ -14705,15 +15262,7 @@ impl OpenGp150App {
                             sl.songs[k] = sl.songs[k + 1];
                         }
                         sl.song_count = (cnt.saturating_sub(1)) as u8;
-                    }
-                    if let Some(j) = jump_req {
-                        self.global.active_setlist_idx = li as u8;
-                        self.global.active_song_idx = j as u8;
-                        if let Some(link) = self.link.as_mut() {
-                            if let Err(e) = link.select_setlist_song(li as u8, j as u8) {
-                                self.status_msg = format!("Jump failed: {e}");
-                            }
-                        }
+                        if r4 { sl.songs[cnt - 1] = SongEntry::empty(); }
                     }
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
@@ -14741,6 +15290,11 @@ impl OpenGp150App {
                             self.new_song_name.clear();
                         }
                     });
+                    if let Some(j) = jump_req
+                        && let Err(e) = self.jump_setlist_song(li, j)
+                    {
+                        self.status_msg = format!("Jump failed: {e}");
+                    }
                 });
         });
     }
@@ -15291,6 +15845,7 @@ impl OpenGp150App {
     fn render_ctrl_map_tab(&mut self, ui: &mut Ui, pal: Palette) {
         let mut ctrl_changed = false;
         let mut global_changed = false;
+        let gp180 = self.gp180_r4();
         const EXP_TARGETS: [&str; 8] = [
             "Preset",
             "Wah Pos",
@@ -15303,6 +15858,9 @@ impl OpenGp150App {
         ];
 
         egui::ScrollArea::vertical().show(ui, |ui| {
+            if gp180 {
+                ui.label(RichText::new("Set the jack type and calibration on the pedal. EXP 2 is the external pedal. Assign the onboard A/B/C switches in Stomp Deck.").small().color(pal.muted));
+            } else {
             // === Card 1: Visual EXP Hardware Source & Jack Mode ===
             Frame::new()
                 .fill(pal.card)
@@ -15427,6 +15985,7 @@ impl OpenGp150App {
 
             ui.add_space(8.0);
 
+            }
             // === Card 3: Preset EXP 1-A / 1-B / 2, CTRL Footswitches & Quick Knobs ===
             Frame::new()
                 .fill(pal.card)
@@ -15436,12 +15995,12 @@ impl OpenGp150App {
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("PRESET ASSIGNMENTS (EXP 1-A / 1-B / EXP 2 · CTRL · QUICK KNOBS)")
+                            RichText::new(if gp180 { "EXTERNAL EXP · CTRL · QUICK KNOBS" } else { "PRESET ASSIGNMENTS (EXP 1-A / 1-B / EXP 2 · CTRL · QUICK KNOBS)" })
                                 .strong()
                                 .color(pal.text),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
+                            if !gp180 && ui
                                 .small_button("Quick: VOL <-> WAH")
                                 .on_hover_text("Sets EXP 1-A = VOL Pedal, EXP 1-B = WAH Auto-Engage on heavy toe-press")
                                 .clicked()
@@ -15468,6 +16027,7 @@ impl OpenGp150App {
                         format!("#{} {}", si + 1, self.slot_display_name(si))
                     });
                     for (i, label) in ["EXP 1-A", "EXP 1-B", "EXP 2"].iter().enumerate() {
+                        if gp180 && i < 2 { continue; }
                         let e = &mut self.ctrl_map.exp[i];
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(*label).strong().color(pal.accent));
@@ -15493,6 +16053,7 @@ impl OpenGp150App {
                                 .changed();
                         });
                     }
+                    if !gp180 {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("EXP 1-B Toe-Switch Action:");
                         for (act, lbl) in [
@@ -15561,11 +16122,14 @@ impl OpenGp150App {
                         }
                     }
                     ui.separator();
-                    const CTRL_MODES: [&str; 6] =
-                        ["Off", "Stomp", "Tap Tempo", "Tuner", "Drum", "Preset+"];
+                    }
+                    const CTRL_MODES: [&str; 9] =
+                        ["Off", "Stomp", "Tap Tempo", "Tuner", "Drum", "Preset+", "Scene+", "Scene-", "Looper"];
+                    let ctrl_modes = &CTRL_MODES[..if gp180 { 9 } else { 6 }];
                     ui.horizontal_wrapped(|ui| {
                         let ctrl_lbls: [String; 12] = std::array::from_fn(|si| self.slot_display_name(si));
-                        for (i, label) in ["CTRL A (FS1)", "CTRL B (FS2)", "CTRL C (EXT)"].iter().enumerate() {
+                        let ctrl_names = if gp180 { ["Ext FS 1", "Ext FS 2", "Virtual CTRL C"] } else { ["CTRL A (FS1)", "CTRL B (FS2)", "CTRL C (EXT)"] };
+                        for (i, label) in ctrl_names.iter().enumerate() {
                             let c = &mut self.ctrl_map.ctrl[i];
                             Frame::new()
                                 .fill(pal.bg)
@@ -15577,9 +16141,9 @@ impl OpenGp150App {
                                     ui.horizontal(|ui| {
                                         egui::ComboBox::from_id_salt(("ctrl_mode", i))
                                             .width(86.0)
-                                            .selected_text(CTRL_MODES[(c.mode as usize).min(5)])
+                                            .selected_text(ctrl_modes[(c.mode as usize).min(ctrl_modes.len() - 1)])
                                             .show_ui(ui, |ui| {
-                                                for (m, &lbl) in CTRL_MODES.iter().enumerate() {
+                                                for (m, &lbl) in ctrl_modes.iter().enumerate() {
                                                     ctrl_changed |= ui
                                                         .selectable_value(&mut c.mode, m as u8, lbl)
                                                         .changed();
@@ -18658,7 +19222,7 @@ impl OpenGp150App {
         let sel_id = egui::Id::new("opengp150_lcd_maker_sel");
         let drag_mode_id = egui::Id::new("opengp150_lcd_maker_drag_resize");
         let mut open = ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
-        if !open {
+        if !open || (self.gp180_connected() && !self.gp180_r5()) {
             return;
         }
         let mut sel_idx = ctx.data(|d| d.get_temp::<usize>(sel_id).unwrap_or(0));
@@ -18762,7 +19326,7 @@ impl OpenGp150App {
                                 .color(pal.muted),
                         );
                         for (bi, blbl) in [
-                            (0usize, "EDIT"),
+                            (0usize, if self.gp180_r5() { "Hold PARA" } else { "EDIT" }),
                             (1usize, "PARA Press"),
                             (2usize, "BACK"),
                             (3usize, "GLOBAL"),
@@ -19358,7 +19922,7 @@ impl OpenGp150App {
                                     ui.horizontal_wrapped(|ui| {
                                         if ui
                                             .button(
-                                                RichText::new("Apply & Save to GP-150")
+                                                RichText::new(if self.gp180_r5() { "Apply & Save to GP-180" } else { "Apply & Save to GP-150" })
                                                     .strong()
                                                     .color(pal.accent),
                                             )
@@ -19398,7 +19962,7 @@ impl OpenGp150App {
                                                     match link.set_global(&self.global) {
                                                         Ok(g) => {
                                                             self.global = g;
-                                                            self.status_msg = "Saved 3 Custom LCD screens to GP-150 flash & switched to Custom View.".to_string();
+                                                            self.status_msg = "Saved 3 Custom LCD screens to the pedal & switched to Custom View.".to_string();
                                                         }
                                                         Err(e) => {
                                                             self.status_msg = format!(
@@ -19428,7 +19992,7 @@ impl OpenGp150App {
                                                     self.status_msg = format!("LCD layout reload failed: {e}");
                                                 } else {
                                                     self.status_msg = format!(
-                                                        "Reloaded {ok_cnt} Custom LCD screens from GP-150."
+                                                        "Reloaded {ok_cnt} Custom LCD screens from the pedal."
                                                     );
                                                 }
                                             }
@@ -19636,3 +20200,6 @@ mod scene_sync_tests {
         assert_eq!(app.audio_cfg.ir_taps, 2048);
     }
 }
+
+#[cfg(test)]
+mod gp180_hardware;

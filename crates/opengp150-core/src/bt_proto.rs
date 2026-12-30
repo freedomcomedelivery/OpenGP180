@@ -20,7 +20,11 @@
 //     BLE switch (`0x0007`), BT Audio status (`0x0003`), BLE Server status (`0x0006`), BLE Client status (`0x000B`).
 //   * `RMT_TRSMIT = 4` & `RMT_MIDI = 5`: `[len: u32_le][midi_or_sysex_bytes: len]`.
 
+#[cfg(feature = "gp180-board")]
+mod gp180;
+
 use crate::crc8;
+use crate::midi::{MidiByteParser, MidiMessage, data_len};
 use crate::dataxfer::{RMT_MIDI, RMT_SYS, RMT_TRSMIT};
 
 pub const LPSPI1_DMA_FRAME_LEN: usize = 172;
@@ -92,6 +96,18 @@ pub enum BleMidiShortEvent {
     ControlChange(u8, u8),
 }
 
+impl BleMidiShortEvent {
+    // Legacy callbacks report only PC and CC. Delegate byte handling to the
+    // same running-status parser used by both firmware targets.
+    fn feed(parser: &mut MidiByteParser, b: u8, send: &mut impl FnMut(Self)) {
+        match parser.feed_byte(b) {
+            Some(MidiMessage::ProgramChange { pgm, .. }) => send(Self::ProgramChange(pgm)),
+            Some(MidiMessage::ControlChange { cc, val, .. }) => send(Self::ControlChange(cc, val)),
+            _ => {}
+        }
+    }
+}
+
 /// Strips BLE-MIDI RFC 7612 / MMA timestamp bytes (`0x80..0xFF` header/timestamp markers) and extracts
 /// clean MIDI byte streams (`on_midi_byte`, preserving running status & interleaved real-time) plus complete
 /// SysEx frames (`0xF0 .. 0xF7`, `on_sysex`).
@@ -100,9 +116,7 @@ pub struct BleMidiParser {
     sysex_len: usize,
     in_sysex: bool,
     status: u8,
-    need_data: u8,
-    data0: u8,
-    have_data0: bool,
+    short: MidiByteParser,
 }
 
 impl Default for BleMidiParser {
@@ -118,23 +132,7 @@ impl BleMidiParser {
             sysex_len: 0,
             in_sysex: false,
             status: 0,
-            need_data: 0,
-            data0: 0,
-            have_data0: false,
-        }
-    }
-
-    #[inline]
-    const fn expected_data_len(st: u8) -> u8 {
-        match st & 0xF0 {
-            0xC0 | 0xD0 => 1,
-            0x80 | 0x90 | 0xA0 | 0xB0 | 0xE0 => 2,
-            0xF0 => match st {
-                0xF1 | 0xF3 => 1,
-                0xF2 => 2,
-                _ => 0,
-            },
-            _ => 0,
+            short: MidiByteParser::new(),
         }
     }
 
@@ -146,18 +144,30 @@ impl BleMidiParser {
     pub fn feed_bytes_raw<FByte, FSysex>(
         &mut self,
         bytes: &[u8],
-        mut on_midi_byte: FByte,
-        mut on_sysex: FSysex,
+        on_midi_byte: FByte,
+        on_sysex: FSysex,
     ) where
         FByte: FnMut(u8),
         FSysex: FnMut(&[u8]),
     {
+        self.feed::<false>(bytes, false, on_midi_byte, on_sysex);
+    }
+
+    // The GP-180 module has already removed timestamps on RMT 4/2.
+    // Never misread a new CC interrupting a partial SysEx as a BLE header.
+    fn feed<const GP180: bool>(
+        &mut self,
+        bytes: &[u8],
+        serial: bool,
+        mut on_midi_byte: impl FnMut(u8),
+        mut on_sysex: impl FnMut(&[u8]),
+    ) {
         if bytes.is_empty() {
             return;
         }
         // Standard MMA BLE-MIDI packets start with a 1-byte Header `10xxxxxx` (`0x80..0xBF`), followed by
         // either a Timestamp `1xxxxxxx` (normal packet) or SysEx continuation data `0xxxxxxx` (`in_sysex`).
-        let is_ble_pkt = (bytes[0] & 0xC0) == 0x80
+        let is_ble_pkt = !serial && (bytes[0] & 0xC0) == 0x80
             && (self.in_sysex || (bytes.len() >= 2 && (bytes[1] & 0x80) != 0));
         if !is_ble_pkt {
             // Raw serial MIDI fallback (no MMA BLE header/timestamps).
@@ -165,6 +175,11 @@ impl BleMidiParser {
                 if b >= 0xF8 {
                     on_midi_byte(b);
                 } else if b == 0xF0 {
+                    if serial {
+                        // Cancel running status in the GP-180 short-message
+                        // decoder, including if the SysEx is later discarded.
+                        on_midi_byte(0xF0);
+                    }
                     self.in_sysex = true;
                     self.sysex_len = 1;
                     self.sysex_buf[0] = 0xF0;
@@ -191,14 +206,12 @@ impl BleMidiParser {
                         self.sysex_len = 0;
                         if b < 0xF0 {
                             self.status = b;
-                            self.have_data0 = false;
                         }
                         on_midi_byte(b);
                     }
                 } else {
                     if (b & 0x80) != 0 && b < 0xF0 {
                         self.status = b;
-                        self.have_data0 = false;
                     }
                     on_midi_byte(b);
                 }
@@ -216,9 +229,22 @@ impl BleMidiParser {
             let b = bytes[i];
             i += 1;
 
+            // On GP-180 MIDI packets a low timestamp can look like a real-time
+            // event. A SysEx end or interleaved real-time event can have its
+            // own timestamp. Consume its slot before interpreting the status.
+            if GP180 && b & 0x80 != 0 && (expect_ts
+                || (self.in_sysex && !after_ts && bytes.get(i).is_some_and(|&v| v >= 0xF7)))
+            {
+                expect_ts = false;
+                after_ts = true;
+                continue;
+            }
             if b >= 0xF8 {
                 on_midi_byte(b);
                 if self.in_sysex {
+                    if GP180 {
+                        after_ts = false;
+                    }
                     continue;
                 }
                 expect_ts = need_data == 0;
@@ -272,25 +298,23 @@ impl BleMidiParser {
                     self.sysex_len = 1;
                     self.sysex_buf[0] = 0xF0;
                     self.status = 0;
-                    self.have_data0 = false;
                     need_data = 0;
                     continue;
                 }
                 if (b & 0x80) != 0 {
                     if b < 0xF0 {
                         self.status = b;
-                        self.have_data0 = false;
                     } else {
                         self.status = 0;
                     }
-                    need_data = Self::expected_data_len(b);
+                    need_data = data_len(b);
                     on_midi_byte(b);
                     expect_ts = need_data == 0;
                     continue;
                 }
                 // Running Status after timestamp: `[Hdr, Ts, d0, d1]`: emit data byte(s) against `self.status`.
                 if self.status >= 0x80 && self.status < 0xF0 {
-                    need_data = Self::expected_data_len(self.status).saturating_sub(1);
+                    need_data = data_len(self.status).saturating_sub(1);
                     on_midi_byte(b);
                     expect_ts = need_data == 0;
                 }
@@ -311,7 +335,6 @@ impl BleMidiParser {
                 need_data = 0;
             }
         }
-        self.need_data = need_data;
     }
 
     pub fn feed_bytes<FShort, FSysex>(
@@ -323,40 +346,13 @@ impl BleMidiParser {
         FShort: FnMut(BleMidiShortEvent),
         FSysex: FnMut(&[u8]),
     {
-        let mut cur_status = self.status & 0xF0;
-        let mut have_d0 = self.have_data0;
-        let mut d0 = self.data0;
+        let mut parser = self.short.resume_channel(self.status);
         self.feed_bytes_raw(
             bytes,
-            |b| {
-                if (b & 0x80) != 0 {
-                    if b < 0xF0 {
-                        cur_status = b & 0xF0;
-                        have_d0 = false;
-                    }
-                    return;
-                }
-                match cur_status {
-                    0xC0 => on_short(BleMidiShortEvent::ProgramChange(b & 0x7F)),
-                    0xB0 => {
-                        if !have_d0 {
-                            d0 = b & 0x7F;
-                            have_d0 = true;
-                        } else {
-                            have_d0 = false;
-                            on_short(BleMidiShortEvent::ControlChange(d0, b & 0x7F));
-                        }
-                    }
-                    _ => have_d0 = false,
-                }
-            },
+            |b| BleMidiShortEvent::feed(&mut parser, b, &mut on_short),
             on_sysex,
         );
-        if cur_status != 0 && (self.status & 0xF0) != cur_status {
-            self.status = cur_status;
-        }
-        self.have_data0 = have_d0;
-        self.data0 = d0;
+        self.short = parser;
     }
 }
 
@@ -843,6 +839,10 @@ impl BtLinkState {
 
     /// Periodic 10 ms housekeeping: drives the boot handshake and stock V1.1.1 `RMT_SYS` bringup.
     pub fn tick_10ms(&mut self, now_ms: u32) {
+        self.tick_named(now_ms, b"GP-150 Audio", b"GP-150 BLE");
+    }
+
+    fn tick_named(&mut self, now_ms: u32, audio: &[u8], ble: &[u8]) {
         if self.tx_waiting_ack && now_ms.wrapping_sub(self.tx_sent_ms) >= 350 {
             if self.tx_retries < 2 {
                 self.tx_retries += 1;
@@ -884,11 +884,11 @@ impl BtLinkState {
                     self.init_step = 2;
                 }
                 2 => {
-                    self.queue_sys_name_36(0x0002, b"GP-150 Audio");
+                    self.queue_sys_name_36(0x0002, audio);
                     self.init_step = 3;
                 }
                 3 => {
-                    self.queue_sys_name_36(0x0008, b"GP-150 BLE");
+                    self.queue_sys_name_36(0x0008, ble);
                     self.init_step = 4;
                 }
                 4 => {
@@ -1024,11 +1024,20 @@ impl BtLinkState {
         FByte: FnMut(u8),
         FSysex: FnMut(&[u8]),
     {
+        self.receive_dma::<false>(dma_frame, on_midi_byte, on_sysex)
+    }
+
+    fn receive_dma<const GP180: bool>(
+        &mut self,
+        dma_frame: &[u8; LPSPI1_DMA_FRAME_LEN],
+        on_midi_byte: impl FnMut(u8),
+        on_sysex: impl FnMut(&[u8]),
+    ) -> bool {
         let wire_len = u16::from_le_bytes([dma_frame[0], dma_frame[1]]) as usize;
         if !(8..=LPSPI1_WIRE_MAX).contains(&wire_len) {
             return false;
         }
-        self.on_rx_wire_inner(&dma_frame[2..2 + wire_len], on_midi_byte, on_sysex)
+        self.on_rx_wire_inner::<GP180, _, _>(&dma_frame[2..2 + wire_len], on_midi_byte, on_sysex)
     }
 
     /// Processes a received 172-byte LPSPI1 DMA frame `[len_lo, len_hi, wire..]`.
@@ -1060,38 +1069,17 @@ impl BtLinkState {
         FShort: FnMut(BleMidiShortEvent),
         FSysex: FnMut(&[u8]),
     {
-        let mut st = 0u8;
-        let mut have_d0 = false;
-        let mut d0 = 0u8;
-        self.on_rx_wire_inner(
+        let mut parser = self.ble_midi.short.resume_channel(self.ble_midi.status);
+        let accepted = self.on_rx_wire_inner::<false, _, _>(
             wire,
-            |b| {
-                if (b & 0x80) != 0 {
-                    if b < 0xF0 {
-                        st = b & 0xF0;
-                        have_d0 = false;
-                    }
-                    return;
-                }
-                match st {
-                    0xC0 => on_short(BleMidiShortEvent::ProgramChange(b & 0x7F)),
-                    0xB0 => {
-                        if !have_d0 {
-                            d0 = b & 0x7F;
-                            have_d0 = true;
-                        } else {
-                            have_d0 = false;
-                            on_short(BleMidiShortEvent::ControlChange(d0, b & 0x7F));
-                        }
-                    }
-                    _ => have_d0 = false,
-                }
-            },
+            |b| BleMidiShortEvent::feed(&mut parser, b, &mut on_short),
             on_sysex,
-        )
+        );
+        self.ble_midi.short = parser;
+        accepted
     }
 
-    fn on_rx_wire_inner<FByte, FSysex>(
+    fn on_rx_wire_inner<const GP180: bool, FByte, FSysex>(
         &mut self,
         wire: &[u8],
         on_midi_byte: FByte,
@@ -1121,6 +1109,13 @@ impl BtLinkState {
             match ctrl_type {
                 0 => {
                     // Data Ack (`0x1d3aa`)
+                    // A delayed ACK from another message must not release
+                    // the next queued notification or truncate a long SysEx.
+                    if GP180
+                        && (!self.tx_waiting_ack || wire[6] & 0x7f != self.tx_msg_seq)
+                    {
+                        return true;
+                    }
                     self.rx_data_acks = self.rx_data_acks.saturating_add(1);
                     self.tx_msg_len = 0;
                     self.tx_waiting_ack = false;
@@ -1176,6 +1171,10 @@ impl BtLinkState {
             self.rx_msg_seq = seq_id;
         }
 
+        if GP180 && offset != self.rx_msg_received {
+            self.queue_ctrl_wire(&build_resend_req_wire(seq_id, total_len));
+            return false;
+        }
         self.rx_msg_buf[offset..offset + chunk.len()].copy_from_slice(chunk);
         self.rx_msg_received = (offset + chunk.len()).max(self.rx_msg_received);
 
@@ -1228,9 +1227,17 @@ impl BtLinkState {
         self.rx_rmt_packets = self.rx_rmt_packets.wrapping_add(1);
         self.last_rx_cmd = ((channel as u16) << 8) | (cmd & 0xFF);
 
-        // If RMT packet requests an RMT-level ACK (`(rmt_flags & 0x0B) == 0x01`), queue 4-byte RMT ACK (`0x0A`, `0x800162ec`).
+        // Independent of the DataXfer ACK above. GP-180 1.1.1 at 0x8001a10a
+        // builds [09, channel, cmd_lo, cmd_hi] for an accepted MIDI request.
+        // Its status handlers consume the request bit (0x80019e98).
         if (rmt_flags & 0x0B) == 0x01 {
-            self.queue_small_rmt((rmt_flags & !0x07) | 0x0A, channel, cmd, &[]);
+            match (GP180, channel, cmd) {
+                (true, RMT_TRSMIT | RMT_MIDI, _) => {
+                    self.queue_small_rmt(0x09, channel, cmd, &[]);
+                }
+                (true, RMT_SYS, 3 | 6 | 11) => {}
+                _ => self.queue_small_rmt((rmt_flags & !0x07) | 0x0A, channel, cmd, &[]),
+            }
         }
         // Ignore pure RMT ACK replies (`(rmt_flags & 0x08) != 0 && body_len == 4`)
         if (rmt_flags & 0x08) != 0 && body_len == 4 {
@@ -1271,6 +1278,10 @@ impl BtLinkState {
                 }
             }
             RMT_MIDI | RMT_TRSMIT => {
+                #[cfg(feature = "gp180-board")]
+                if GP180 {
+                    return self.receive_gp180_midi(channel, cmd, body_len, on_midi_byte, on_sysex);
+                }
                 self.active_midi_channel = channel;
                 self.active_midi_cmd = if cmd == 1 { 1 } else { 2 };
                 let payload = &self.rx_decomp_buf[4..body_len];

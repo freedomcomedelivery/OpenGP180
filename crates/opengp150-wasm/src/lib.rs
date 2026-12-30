@@ -6,6 +6,10 @@
 use core::f32::consts::TAU;
 use std::alloc::{Layout, handle_alloc_error};
 
+use opengp150_core::editor::{
+    self, BlockEditor, ParaTurn, adjust_block_param, adjust_global_eq_item,
+    build_selected_model_label, move_slot_in_order, step_selected_in_order,
+};
 use opengp150_core::ext_host::{CONTROL_COUNT, Control, HostView, Notice};
 use opengp150_core::fs_ctrl::{FootswitchCtrl, MODE_TOAST_MS};
 use opengp150_core::fw_node::{ExpMenuDraft, FwNode};
@@ -22,9 +26,6 @@ use opengp150_core::{
 
 const FB_PIXELS: usize = (LCD_WIDTH as usize) * (LCD_HEIGHT as usize);
 const RGBA_LEN: usize = FB_PIXELS * 4;
-
-const SAVE_CHARSET: &[u8] =
-    b" ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_+/!.";
 
 const EXT_HOST_MODELS: [&[u8]; 6] = [
     b"Brit 800 Studio.nam ",
@@ -239,263 +240,11 @@ fn peak_to_meter_pct(peak: f32) -> u8 {
     }
 }
 
-fn step_save_char(cur: u8, delta: i8) -> u8 {
-    let pos = SAVE_CHARSET.iter().position(|&c| c == cur).unwrap_or(0) as i32;
-    let next = (pos + delta as i32).rem_euclid(SAVE_CHARSET.len() as i32) as usize;
-    SAVE_CHARSET[next]
-}
+use opengp150_core::editor::{copy_preset_name_for_edit, step_save_char};
 
-fn copy_preset_name_for_edit(src: &[u8]) -> [u8; 16] {
-    let mut out = [b' '; 16];
-    for i in 0..16.min(src.len()) {
-        let c = src[i];
-        if c == 0 {
-            break;
-        }
-        out[i] = if SAVE_CHARSET.contains(&c) { c } else { b' ' };
-    }
-    out
-}
-
-fn step_selected_in_order(order: &[u8; BLOCK_COUNT], selected: u8, delta: i8) -> u8 {
-    let sel = (selected as usize).min(BLOCK_COUNT - 1) as u8;
-    let cur_pos = order
-        .iter()
-        .position(|&s| (s as usize).min(BLOCK_COUNT - 1) as u8 == sel)
-        .unwrap_or(0);
-    let next_pos = ((cur_pos as i16 + delta as i16).rem_euclid(BLOCK_COUNT as i16)) as usize;
-    (order[next_pos] as usize).min(BLOCK_COUNT - 1) as u8
-}
-
-fn move_slot_in_order(node: &mut FwNode, slot_idx: usize, delta: i8) {
-    if delta == 0 {
-        return;
-    }
-    let target = slot_idx.min(BLOCK_COUNT - 1) as u8;
-    let Some(mut pos) = node
-        .dsp
-        .order
-        .iter()
-        .position(|&s| (s as usize).min(BLOCK_COUNT - 1) as u8 == target)
-    else {
-        return;
-    };
-    let dest = (pos as i16 + delta as i16).clamp(0, (BLOCK_COUNT - 1) as i16) as usize;
-    while pos < dest {
-        node.dsp.order.swap(pos, pos + 1);
-        pos += 1;
-    }
-    while pos > dest {
-        node.dsp.order.swap(pos, pos - 1);
-        pos -= 1;
-    }
-    node.active_preset[0x78..0x84].copy_from_slice(&node.dsp.order);
-}
-
-fn adjust_block_param(node: &mut FwNode, block_idx: usize, row_idx: usize, delta: i8) {
-    let slot = block_idx.min(BLOCK_COUNT - 1);
-    let eid = node.dsp.slots[slot].effect_id;
-    let cat = effect_category_from_id(eid, slot);
-    let descs = effect_param_descs(eid, slot);
-    let Some(desc) = descs.get(row_idx) else {
-        return;
-    };
-    let ir_val = node.dsp.slots[slot].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
-    let nam_pwr_val = node.dsp.slots[slot].params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
-    if opengp150_core::is_cab_param_disabled_for_ir(cat, desc.param_idx, ir_val)
-        || opengp150_core::is_nam_power_param_disabled(cat, desc.param_idx, nam_pwr_val)
-    {
-        return;
-    }
-    let is_model = desc.unit == opengp150_core::ParamUnit::ModelIndex
-        || desc.param_idx as usize >= opengp150_core::MAX_SLOT_PARAMS;
-    let p_idx = if is_model {
-        opengp150_core::MODEL_SELECT_PARAM_IDX
-    } else {
-        (desc.param_idx as usize).min(opengp150_core::MAX_SLOT_PARAMS - 1)
-    };
-    let cur = if is_model {
-        opengp150_core::effect_model_from_id(eid, slot) as f32
-    } else {
-        node.dsp.slots[slot].params[p_idx]
-    };
-    let next = opengp150_core::step_param_value_with_mode(
-        desc,
-        cur,
-        delta,
-        node.global.fine_param_step,
-    );
-    node.set_slot_param(slot, desc.param_idx as usize, next);
-}
-
-fn adjust_global_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
-    if delta == 0 {
-        return false;
-    }
-    let d = delta as i32;
-    let g = &mut node.global;
-    match item_idx {
-        0 => g.input_level_db = (g.input_level_db as i32 + d).clamp(-20, 20) as i8,
-        1 => g.output_vol = (g.output_vol as i32 + d).clamp(0, 100) as u8,
-        2 => {
-            g.no_cab_left = !g.no_cab_left;
-            node.dsp.no_cab_left = g.no_cab_left;
-        }
-        3 => {
-            g.no_cab_right = !g.no_cab_right;
-            node.dsp.no_cab_right = g.no_cab_right;
-        }
-        4 => g.usb_mode = (g.usb_mode as i32 + d).rem_euclid(4) as u8,
-        5 => g.usb_audio_vol = (g.usb_audio_vol as i32 + d).clamp(0, 100) as u8,
-        6 => g.usb_rec_vol = (g.usb_rec_vol as i32 + d).clamp(0, 100) as u8,
-        8 => g.bt_vol = (g.bt_vol as i32 + d).clamp(0, 100) as u8,
-        9 => g.midi_channel = (g.midi_channel as i32 + d).rem_euclid(17) as u8,
-        10 => g.midi_in_source = (g.midi_in_source as i32 + d).rem_euclid(4) as u8,
-        11 => g.midi_cc_profile = u8::from(g.midi_cc_profile == 0),
-        12 => g.eq_enabled = !g.eq_enabled,
-        14 => {
-            g.hp_mode = u8::from(g.hp_mode == 0);
-            if g.hp_mode == 0 {
-                g.trrs_mic_enabled = false;
-            }
-        }
-        15 => g.usb_charge = (g.usb_charge as i32 + d).rem_euclid(3) as u8,
-        16 => g.cpu_mode = (g.cpu_mode as i32 + d).rem_euclid(6) as u8,
-        17 => g.lcd_brightness = (g.lcd_brightness as i32 + d * 5).clamp(10, 100) as u8,
-        18 => g.footswitch_mode = (g.footswitch_mode as i32 + d).rem_euclid(5) as u8,
-        19 => g.midi_tx_feedback = !g.midi_tx_feedback,
-        20 => g.midi_clock_sync = !g.midi_clock_sync,
-        21 => g.auto_save_preset = !g.auto_save_preset,
-        22 => g.fine_param_step = !g.fine_param_step,
-        23 => g.main_out_mode = (g.main_out_mode as i32 + d).rem_euclid(3) as u8,
-        29 => {
-            g.trrs_mic_enabled = !g.trrs_mic_enabled;
-            if g.trrs_mic_enabled {
-                g.hp_mode = 1;
-            }
-        }
-        30 => {
-            let step = if g.fine_param_step { 1 } else { 5 };
-            g.trrs_mic_vol = (g.trrs_mic_vol as i32 + d * step).clamp(0, 100) as u8;
-        }
-        31 => g.trrs_mic_route = (g.trrs_mic_route as i32 + d).rem_euclid(3) as u8,
-        _ => return false,
-    }
-    true
-}
-
-fn adjust_global_eq_item(node: &mut FwNode, item_idx: usize, delta: i8) -> bool {
-    if delta == 0 {
-        return false;
-    }
-    let d = delta as i32;
-    let g = &mut node.global;
-    let step_freq = |cur: u16| -> u16 {
-        let step = ((cur as i32) / 14).max(2);
-        (cur as i32 + d * step).clamp(20, 20000) as u16
-    };
-    match item_idx {
-        0 => g.eq_enabled = !g.eq_enabled,
-        1 => g.eq_post = !g.eq_post,
-        2 => {
-            let c = g.eq_low_cut_hz as i32;
-            let n = if c == 0 {
-                if d > 0 { 80 } else { 0 }
-            } else {
-                c + d * 10
-            };
-            g.eq_low_cut_hz = if n < 20 { 0 } else { n.clamp(20, 500) as u16 };
-        }
-        3 => {
-            let c = g.eq_high_cut_hz as i32;
-            let n = if c == 0 {
-                if d < 0 { 12000 } else { 2000 }
-            } else {
-                c + d * 500
-            };
-            g.eq_high_cut_hz = if !(2000..=20000).contains(&n) {
-                0
-            } else {
-                n as u16
-            };
-        }
-        4 => g.eq_band_types ^= 1,
-        5 => g.eq_bands[0].freq_hz = step_freq(g.eq_bands[0].freq_hz),
-        6 => g.eq_bands[0].gain_db10 = (g.eq_bands[0].gain_db10 as i32 + d).clamp(-120, 120) as i16,
-        7 => g.eq_bands[0].q_x10 = (g.eq_bands[0].q_x10 as i32 + d).clamp(3, 100) as u8,
-        8 => g.eq_bands[1].freq_hz = step_freq(g.eq_bands[1].freq_hz),
-        9 => g.eq_bands[1].gain_db10 = (g.eq_bands[1].gain_db10 as i32 + d).clamp(-120, 120) as i16,
-        10 => g.eq_bands[1].q_x10 = (g.eq_bands[1].q_x10 as i32 + d).clamp(3, 100) as u8,
-        11 => g.eq_bands[2].freq_hz = step_freq(g.eq_bands[2].freq_hz),
-        12 => g.eq_bands[2].gain_db10 = (g.eq_bands[2].gain_db10 as i32 + d).clamp(-120, 120) as i16,
-        13 => g.eq_bands[2].q_x10 = (g.eq_bands[2].q_x10 as i32 + d).clamp(3, 100) as u8,
-        14 => g.eq_band_types ^= 2,
-        15 => g.eq_bands[3].freq_hz = step_freq(g.eq_bands[3].freq_hz),
-        16 => g.eq_bands[3].gain_db10 = (g.eq_bands[3].gain_db10 as i32 + d).clamp(-120, 120) as i16,
-        17 => g.eq_bands[3].q_x10 = (g.eq_bands[3].q_x10 as i32 + d).clamp(3, 100) as u8,
-        _ => return false,
-    }
-    true
-}
-
-fn build_selected_model_label(node: &FwNode, sel: usize) -> [u8; 24] {
-    let sel_eid = node.dsp.slots[sel].effect_id;
-    let sel_c = effect_category_from_id(sel_eid, sel);
-    let mut model_lbl = [0u8; 24];
-    if !opengp150_core::is_effect_empty(sel_eid) {
-        let src_str: &str = if let Some(ufx_slot) = opengp150_core::user_fx_slot_from_id(sel_eid) {
-            node.user_fx_slot_display_name(ufx_slot)
-        } else if sel_c == 3 {
-            let nam_idx = (node.dsp.slots[sel].params[opengp150_core::NAM_SLOT_PARAM_IDX]
-                .clamp(1.0, opengp150_core::NAM_BANK as f32)
-                + 0.5) as usize;
-            node.nam_slot_display_name(nam_idx)
-        } else if sel_c == 6 {
-            let cab_idx = (node.dsp.slots[sel].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX]
-                .clamp(0.0, opengp150_core::CAB_IR_BANK as f32)
-                + 0.5) as usize;
-            node.cab_slot_display_name(cab_idx)
-        } else if is_amp_mix_effect(sel_eid, sel) {
-            let max_amix = (7 + opengp150_core::NAM_BANK) as f32;
-            let a_idx = (node.dsp.slots[sel].params[0].clamp(0.0, max_amix) + 0.5) as usize;
-            let b_idx = (node.dsp.slots[sel].params[6].clamp(0.0, max_amix) + 0.5) as usize;
-            let name_a = if a_idx >= 8 {
-                node.nam_slot_display_name(a_idx - 7)
-            } else {
-                opengp150_core::model_name(4, a_idx).1
-            };
-            let name_b = if b_idx >= 8 {
-                node.nam_slot_display_name(b_idx - 7)
-            } else {
-                opengp150_core::model_name(4, b_idx).1
-            };
-            let sa = name_a.as_bytes();
-            let sb = name_b.as_bytes();
-            let ta = sa.len().min(10);
-            model_lbl[..ta].copy_from_slice(&sa[..ta]);
-            if ta + 2 < model_lbl.len() {
-                model_lbl[ta] = b'+';
-                let tb = sb.len().min(model_lbl.len() - ta - 1);
-                model_lbl[ta + 1..ta + 1 + tb].copy_from_slice(&sb[..tb]);
-            }
-            ""
-        } else {
-            let mi = opengp150_core::effect_model_from_id(sel_eid, sel);
-            opengp150_core::model_name(sel_c, mi).1
-        };
-        let sb = src_str.as_bytes();
-        let cp = sb.len().min(model_lbl.len());
-        model_lbl[..cp].copy_from_slice(&sb[..cp]);
-    }
-    model_lbl
-}
-
-fn page_for_fs_mode(mode: u8) -> UiPage {
-    match mode {
-        1 => UiPage::StompGig,
-        4 => UiPage::SetlistDeck,
-        _ => UiPage::Home,
-    }
+// The web control surface has no actions for startup layout or hold mode.
+fn adjust_global_item(node: &mut FwNode, item: usize, delta: i8) -> bool {
+    item <= 31 && editor::adjust_global_item(node, item, delta)
 }
 
 impl SimState {
@@ -840,67 +589,32 @@ impl SimState {
             }
             UiPage::BlockParams => {
                 let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
-                let eid = self.node.dsp.slots[sel].effect_id;
-                let descs = effect_param_descs(eid, sel);
-                let is_rotary_edit = opengp150_core::is_rotary_block_edit(
-                    self.node.global.startup_view,
-                    eid,
-                    sel,
-                );
-                if is_rotary_edit {
-                    let count = descs.len();
-                    let cur_page = (self.param_cursor as usize) / 3;
-                    if let Some(model_row_idx) =
-                        opengp150_core::block_para_model_desc_index(eid, sel)
-                    {
-                        adjust_block_param(&mut self.node, sel, model_row_idx, delta);
-                        let new_eid = self.node.dsp.slots[sel].effect_id;
-                        let new_count = effect_param_descs(new_eid, sel).len();
-                        let max_page = new_count.saturating_sub(1) / 3;
-                        self.param_cursor = (cur_page.min(max_page) * 3)
-                            .min(new_count.saturating_sub(1)) as u8;
-                        self.param_scroll = 0;
-                        self.param_editing = false;
-                        self.preset_dirty = true;
-                    } else if count > 0 {
-                        let total_pages = count.div_ceil(3).max(1);
-                        let next_page = (cur_page as i32 + delta as i32)
-                            .rem_euclid(total_pages as i32) as usize;
-                        self.param_cursor = (next_page * 3).min(count.saturating_sub(1)) as u8;
+                let block = BlockEditor::read(&self.node, sel);
+                let step = if self.param_editing { delta } else { delta.signum() };
+                match block.turn_with_steps(self.param_cursor, self.param_editing, step, delta) {
+                    ParaTurn::Cursor(cursor) => {
+                        self.param_cursor = cursor;
+                        self.clamp_param_menu(false);
+                    }
+                    ParaTurn::Page(cursor) => {
+                        self.param_cursor = cursor;
                         self.param_editing = false;
                     }
-                } else if self.param_editing {
-                    let was_model = descs
-                        .get(self.param_cursor as usize)
-                        .is_some_and(|d| d.unit == opengp150_core::ParamUnit::ModelIndex);
-                    adjust_block_param(&mut self.node, sel, self.param_cursor as usize, delta);
-                    self.clamp_param_menu(was_model);
-                    self.preset_dirty = true;
-                } else if !descs.is_empty() {
-                    let count = descs.len();
-                    let cat = effect_category_from_id(eid, sel);
-                    let ir_val =
-                        self.node.dsp.slots[sel].params[opengp150_core::CAB_IR_SLOT_PARAM_IDX];
-                    let nam_pwr =
-                        self.node.dsp.slots[sel].params[opengp150_core::NAM_PWR_AMP_PARAM_IDX];
-                    let step_dir = if delta >= 0 { 1i16 } else { -1i16 };
-                    let mut next_cur =
-                        ((self.param_cursor as i16 + step_dir).rem_euclid(count as i16)) as usize;
-                    for _ in 0..count {
-                        let d = &descs[next_cur];
-                        if !opengp150_core::is_cab_param_disabled_for_ir(cat, d.param_idx, ir_val)
-                            && !opengp150_core::is_nam_power_param_disabled(
-                                cat,
-                                d.param_idx,
-                                nam_pwr,
-                            )
-                        {
-                            break;
+                    ParaTurn::Edit { row, step, keep_page } => {
+                        adjust_block_param(&mut self.node, sel, row, step);
+                        if keep_page {
+                            let id = self.node.dsp.slots[sel].effect_id;
+                            self.param_cursor = block.retained_page(self.param_cursor, id);
+                            self.param_scroll = 0;
+                            self.param_editing = false;
+                        } else {
+                            let model = effect_param_descs(block.effect_id(), sel)
+                                .get(row)
+                                .is_some_and(|d| d.unit == opengp150_core::ParamUnit::ModelIndex);
+                            self.clamp_param_menu(model);
                         }
-                        next_cur = ((next_cur as i16 + step_dir).rem_euclid(count as i16)) as usize;
+                        self.preset_dirty = true;
                     }
-                    self.param_cursor = next_cur as u8;
-                    self.clamp_param_menu(false);
                 }
             }
             UiPage::GlobalMenu => match self.global_subpage {
@@ -943,34 +657,7 @@ impl SimState {
             UiPage::QuickKnobMenu => {
                 if self.param_editing {
                     let row = self.global_eq_cursor as usize;
-                    let mut eids = [0u32; BLOCK_COUNT];
-                    for i in 0..BLOCK_COUNT {
-                        eids[i] = self.node.dsp.slots[i].effect_id;
-                    }
-                    if row < 3 {
-                        self.node.global.home_quick_knobs[row] =
-                            opengp150_core::lcd_ui::step_valid_quick_knob_target(
-                                self.node.global.home_quick_knobs[row],
-                                delta,
-                                &eids,
-                            );
-                    } else if row < 6 {
-                        let i = row - 3;
-                        self.node.global.fssd_quick_knobs[i] =
-                            opengp150_core::lcd_ui::step_valid_quick_knob_target(
-                                self.node.global.fssd_quick_knobs[i],
-                                delta,
-                                &eids,
-                            );
-                    } else if row < 9 {
-                        let i = row - 6;
-                        self.node.custom_lcd.knob_targets[i] =
-                            opengp150_core::lcd_ui::step_valid_quick_knob_target(
-                                self.node.custom_lcd.knob_targets[i],
-                                delta,
-                                &eids,
-                            );
-                    }
+                    editor::step_quick_knob(&mut self.node, row, delta);
                 } else {
                     self.global_eq_cursor = ((self.global_eq_cursor as i16 + delta as i16)
                         .rem_euclid(opengp150_core::lcd_ui::QUICK_KNOB_MENU_ITEMS as i16))
@@ -990,30 +677,7 @@ impl SimState {
             }
             UiPage::DrumMenu => {
                 if self.param_editing {
-                    match self.drum_cursor {
-                        0 => self.node.drum.enabled = !self.node.drum.enabled,
-                        1 => {
-                            self.node.drum.style = ((self.node.drum.style as i16 + delta as i16)
-                                .rem_euclid(opengp150_core::drums::DRUM_STYLE_COUNT as i16))
-                                as u8;
-                        }
-                        2 => {
-                            let bpm =
-                                (self.node.drum.bpm as i32 + delta as i32).clamp(40, 250) as u16;
-                            self.node.set_drum_bpm(bpm);
-                        }
-                        3 => {
-                            self.node.drum.subdivision =
-                                ((self.node.drum.subdivision as i16 + delta as i16)
-                                    .rem_euclid(opengp150_core::drums::DRUM_SUBDIV_COUNT as i16))
-                                    as u8;
-                        }
-                        4 => {
-                            self.node.drum.volume =
-                                (self.node.drum.volume as i32 + delta as i32).clamp(0, 100) as u8;
-                        }
-                        _ => self.node.set_drum_sync(!self.node.drum.sync),
-                    }
+                    editor::turn_drum(&mut self.node, self.drum_cursor, delta);
                 } else {
                     self.drum_cursor = ((self.drum_cursor as i16 + delta as i16)
                         .rem_euclid(DRUM_MENU_ITEMS as i16))
@@ -1063,16 +727,9 @@ impl SimState {
             }
             UiPage::BlockParams => {
                 let sel = (self.selected_block as usize).min(BLOCK_COUNT - 1);
-                let eid = self.node.dsp.slots[sel].effect_id;
-                if opengp150_core::is_rotary_block_edit(
-                    self.node.global.startup_view,
-                    eid,
-                    sel,
-                ) {
-                    let count = effect_param_descs(eid, sel).len();
-                    let total_pages = count.div_ceil(3).max(1);
-                    let next_page = ((self.param_cursor as usize / 3) + 1) % total_pages;
-                    self.param_cursor = (next_page * 3).min(count.saturating_sub(1)) as u8;
+                let block = BlockEditor::read(&self.node, sel);
+                if block.rotary() {
+                    self.param_cursor = block.step_page(self.param_cursor, 1);
                     self.param_editing = false;
                 } else {
                     self.param_editing = !self.param_editing;
@@ -1081,20 +738,11 @@ impl SimState {
             UiPage::EditChain | UiPage::GlobalEqMenu | UiPage::DrumMenu => {
                 self.param_editing = !self.param_editing;
             }
-            UiPage::QuickKnobMenu => match self.global_eq_cursor as usize {
-                9 => {
-                    self.node.global.home_quick_knobs = opengp150_core::DEFAULT_HOME_QUICK_KNOBS;
-                }
-                10 => {
-                    self.node.global.fssd_quick_knobs = opengp150_core::DEFAULT_FSSD_QUICK_KNOBS;
-                }
-                11 => {
-                    self.node.custom_lcd.knob_targets = opengp150_core::DEFAULT_FSSD_QUICK_KNOBS;
-                }
-                _ => {
+            UiPage::QuickKnobMenu => {
+                if editor::reset_quick_knob(&mut self.node, self.global_eq_cursor as usize).is_none() {
                     self.param_editing = !self.param_editing;
                 }
-            },
+            }
             UiPage::GlobalMenu => match self.global_subpage {
                 None => {
                     let cat = self.global_cursor.min((GLOBAL_CATEGORY_COUNT - 1) as u8);
@@ -1419,21 +1067,10 @@ impl SimState {
                     }
                 }
             },
-            UiPage::DrumMenu => match knob_idx {
-                0 => {
-                    self.node.drum.style = ((self.node.drum.style as i16 + delta as i16)
-                        .rem_euclid(opengp150_core::drums::DRUM_STYLE_COUNT as i16))
-                        as u8;
-                }
-                1 => {
-                    let bpm = (self.node.drum.bpm as i32 + delta as i32 * 2).clamp(40, 250) as u16;
-                    self.node.set_drum_bpm(bpm);
-                }
-                _ => {
-                    self.node.drum.volume =
-                        (self.node.drum.volume as i32 + delta as i32 * 2).clamp(0, 100) as u8;
-                }
-            },
+            UiPage::DrumMenu => {
+                let step = if knob_idx == 0 { delta } else { delta.saturating_mul(2) };
+                editor::turn_drum(&mut self.node, editor::DRUM_KNOB_ROWS[knob_idx], step);
+            }
             _ => self.turn_para(delta),
         }
     }
@@ -1515,7 +1152,7 @@ impl SimState {
                 };
                 self.restore_usb_loop_slot_if_needed();
                 self.node.global.footswitch_mode = next_mode;
-                self.page = page_for_fs_mode(next_mode);
+                self.page = editor::page_for_fs_mode(next_mode, opengp150_core::STARTUP_VIEW_RIG_VIEW);
                 self.nav.sync_main_page(self.page);
                 self.mode_toast_code = next_mode;
                 self.mode_toast_until_ms = self.now_ms.wrapping_add(MODE_TOAST_MS);

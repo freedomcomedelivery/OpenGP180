@@ -414,7 +414,15 @@ pub unsafe fn system_init(vtor_addr: u32) {
             (0x8000_0017, 0x030B_0031), // Region 7: 32M contiguous SDRAM WBWA (0x8000_0000..0x8200_0000)
             (0x8200_0018, 0x030B_0031), // Region 8: 32M upper SDRAM WBWA (0x8200_0000 if 64 MiB fitted)
         ];
-        for (rbar, rasr) in MPU_REGIONS {
+        // GP-180 sets up the MPU before it can trust the SDRAM image.
+        #[cfg(gp180_board)]
+        #[unsafe(link_section = ".rodata.itcm")]
+        static BOOT_MPU: [(u32, u32); 9] = MPU_REGIONS;
+        #[cfg(gp180_board)]
+        let regions = BOOT_MPU.iter().copied();
+        #[cfg(not(gp180_board))]
+        let regions = MPU_REGIONS;
+        for (rbar, rasr) in regions {
             MPU_RBAR.write(rbar);
             MPU_RASR.write(rasr);
         }
