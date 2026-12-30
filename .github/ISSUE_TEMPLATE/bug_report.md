@@ -1,24 +1,23 @@
 ---
-name: Bug report
-about: Report a bug in OpenGP150 firmware or desktop Suite
-title: "[Bug] "
+name: GP-180 bug report
+about: Report a problem with OpenGP180 firmware, Suite or the USB updater
+title: "[GP-180] "
 labels: bug
 ---
 
-## Environment
-- **OpenGP150 version:** (e.g. `0.4.0-alpha`)
-- **Mode:** Physical GP-150 (USB-C) / Virtual Engine (`--virtual`)
-- **Host OS:** (e.g. macOS 15 arm64, Ubuntu 24.04)
+English or Russian is fine. Можно писать по-русски.
 
-## Description
-A clear description of the bug and what you expected to happen.
+## Setup
+- Firmware shown on the pedal and build number if available
+- Suite or updater version, computer and operating system
+- USB, Bluetooth, EXP or MIDI connection and controller model
 
-## Diagnostics & Logs
-If connected to hardware, please attach output (sanitize any personal file paths):
-- `opengp150 --audio-diag`
-- `opengp150 --flash-diag`
-- `opengp150 --verify-fw <bin>` (if firmware packaging/flashing related)
+## Steps
+1.
+2.
 
-## Steps to Reproduce
-1. ...
-2. ...
+## What happened
+Describe what you expected and what you saw or heard. For an update problem, include the last confirmed step and whether it came from SIMULATED or USB.
+
+## Optional attachments
+Remove personal paths, identifiers and account details from screenshots and logs. Please keep stock firmware, device dumps and licensed models private.

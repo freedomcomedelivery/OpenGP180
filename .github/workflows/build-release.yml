@@ -539,6 +539,7 @@ jobs:
     name: Publish Multi-Platform Release
     needs: [build-firmware, build-macos, build-windows, build-android, build-linux-qt]
     if: >-
+      github.repository == 'GalangKangin/OpenGP150' &&
       !cancelled() &&
       needs.build-firmware.result == 'success' &&
       needs.build-macos.result == 'success' &&

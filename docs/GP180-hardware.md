@@ -1,4 +1,27 @@
-# GP-180 hardware check · R3
+# OpenGP180 R5 on a physical GP-180
+
+**Build 2026123005 · R5 · aab601a4**. One GP-180 and one Apple Silicon Mac. The version printed by the running firmware is independent of the USB MIDI name OpenGP180 C1. [Install R5](gp180/INSTALL.md) · [Player guide](gp180/PLAY.md)
+
+| Check | Observed on the pedal |
+| --- | --- |
+| Bootloader | The GP-180 accepted 357 of 357 application blocks, acknowledged VERIFY and FINISH and booted R5. One region, kind `0x62`, at `0x38000`, 1,461,938 bytes unpacked. |
+| Upgrade from R4 | The exported 1A and 33C presets matched their R4 exports byte for byte. The eight setlists, active song, Auto Save and external EXP calibration were still available. |
+| Suite via USB | A transfer interrupted before commit left the slot empty. Subsequent uploads of a NAM model, cabinet IR and the SDK stereo tremolo succeeded. The test exercised three OGL3 layouts, User FX category changes, five parameters, a preset round trip with all three asset references, and switching 1A → 33C → 1A. |
+| Digital audio | A 200 Hz test tone was reamped over USB with MASTER at zero and the DAC muted. Both Punky and a chain using NAM, IR and User FX produced processed audio. The latter ran for 150,528 frames at 48 kHz with zero buffer errors and no new late blocks. This measures the digital path. |
+| Live Set and switch C | The player confirmed that BPM and MASTER were fully visible. Four Suite Test Fire events at 600 ms intervals produced 100 BPM. A different C assignment was applied and restored. This R5 check exercised the software action. Physical hold C was tested on R4, moving from scene 3 to 4 at 132 BPM. |
+| Cold boot with all three files | Power was removed with USB disconnected. Uptime changed from 521.229 s to 7.254 s. Before any new writes, the occupied slots NAM 15, IR 10 and User FX 8 and all 1,856 bytes of library metadata matched, including the five parameter descriptions. Firmware checks data CRCs at boot. The USB comparison covered the metadata, without a raw flash dump. |
+
+## Scope
+
+The BIN and ELF in the R5 release are the files from the hardware test. The Mac executables were packaged from source with local build paths removed. The public USB updater uses the same transfer sequence, adds input checks and is restricted to the current boot layout. The release package was checked offline, including a complete simulated transfer. The repackaged Mac tools were not used to reflash the pedal.
+
+Earlier hardware checks below cover external EXP, charging, clocks, BLE and USB MIDI. The Chocolate Plus TRS link did not produce a confirmed MIDI message. Battery percentage and GP-150 recovery are unavailable. [Preset transfer formats](gp180/PLAY.md#preset-transfer-formats) are described in the player guide. Long transfers through a virtual CoreMIDI port sometimes timed out during emulator testing. The physical USB run completed.
+
+## Previous versions
+
+The following notes describe the specified builds only. R5 adds library uploads and custom layouts that earlier versions lacked.
+
+### GP-180 hardware check · R3
 
 The GP-180 bootloader acknowledged all 298 blocks, VERIFY and FINISH. The test used firmware `08ab30ba`, build 2026123003, on one pedal connected to a Mac. The USB MIDI label is OpenGP180 C1. The label is independent of the firmware revision.
 
@@ -8,13 +31,13 @@ The GP-180 bootloader acknowledged all 298 blocks, VERIFY and FINISH. The test u
 * Two passes across all 99 slots, before and after the transfer, matched the expected graph, scene and D5 checksums. Each pass applied 105 of 107 USB messages. The two intentional out-of-range Program Changes 99 and 127 were rejected.
 * The GP-150 IR and NAM library commands are unsupported. No new claim about TRS, BLE, analog output or battery telemetry follows from this USB run.
 
-# GP-180 compatibility notes for R1
+### GP-180 compatibility notes for R1
 
 R1 keeps the E5 control and audio paths and the same nine-slot journal. The EJ diagnostic build temporarily added IRQ20 telemetry. With the 3.5 to 6.35 mm cable and a Chocolate Plus, reconnecting the plug produced UART errors. Pressing B three times with a stationary cable produced no new IRQ and no received byte. The wired path remains unverified.
 
 With the controller on battery, the Mac MIDI driver disconnected from FootCtrlPlus, and GP-180 BT enabled before restarting the controller, EJ applied all 14 in-range Program Changes over direct BLE MIDI. The last three selected 1A, 1C and 1B. PC 46 arrived outside the supported range and left the active slot unchanged. Separate Mac tests passed 14 numbered CCs, 5 preset and bypass changes, and 27 SysEx replies.
 
-# GP-180 hardware check · E5
+### GP-180 hardware check · E5
 
 One GP-180 on macOS. Firmware source `bf9ef106`, upstream `8655e3b0`. The screen shows GP180 E5. The application keeps the USB name OpenGP180 E1 and revision 0407.
 
@@ -38,7 +61,7 @@ One GP-180 on macOS. Firmware source `bf9ef106`, upstream `8655e3b0`. The screen
 
 Run `scripts/gp180.sh check` for host and ARM tests. The [TRS panel test](../crates/opengp180-fw/emulator/trs_controls.py) drives the virtual panel on the firmware ELF, checks Jack 1 multiplexing, IRQ20 and a sequence of PC and CC messages. The [Mac probe](../scripts/gp180-probe.m) reads reports 41, 43 and 45 directly from the pedal.
 
-# GP-180 hardware check · E4
+### GP-180 hardware check · E4
 
 One GP-180 on macOS was tested with source commit `a34a4cef875541208a3055a2b642f08c07f88840`, built from OpenGP150 `8655e3b0`. Rust 1.99.1, thumbv7em-none-eabihf, identity a34a4cef / 0.6.2-hotfix.2, GP-180 V1.1.1 package template. The screen shows GP180 E4. To maintain interoperability, USB still reports OpenGP180 E1 (0407), and the LCD driver retains the LCD2 diagnostic protocol.
 

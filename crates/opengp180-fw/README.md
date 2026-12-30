@@ -56,9 +56,10 @@ scripts/gp180.sh pack /path/to/GP-180.bin target/gp180/OpenGP180.bin
 
 The first command writes an unstripped `target/gp180/OpenGP180.elf`. Only the second requires a local unmodified factory GP-180 V1.1.1 image. The [packer](../../tools/gp180-pack/README.md) checks its SHA-256 and creates a single HTFW application region. Choose a new output path if an older package is present. Neither command flashes a device. The temporary raw application is for emulation only.
 
-For the R5 build, run the following before packing. Use the original eight-character revision for a source archive. The commands target the board-specific Cargo workspace. Leave these overrides unset for upstream GP-150 builds.
+The R5 release retains its original build identity `aab601a4`. The public port commit [9225cff](https://github.com/freedomcomedelivery/OpenGP180/commit/9225cffddc20fdaf7ddc0869b6cfddfadd65b756) groups the development work into a single commit with the exact source tree `1dc63f8205726d499d7468bf4f7e3ca5f2c090cc`. The updater and publishing files were added separately. For an R5 rebuild, set these variables **before** building or packaging. Different build paths and toolchains may change the output bytes. For derivative builds use your own revision and build number. The commands target the board-specific Cargo workspace. Leave these overrides unset for upstream GP-150 builds.
 
 ```sh
+export OPENGP150_GIT_HASH=aab601a4
 export OPENGP150_RELEASE_VERSION=0.6.2-hotfix.2+gp180.r5 OPENGP150_BUILD_ID=2026123005
 export CARGO_TARGET_THUMBV7EM_NONE_EABIHF_RUSTFLAGS="--remap-path-prefix=$HOME=/home/build --remap-path-prefix=$PWD=."
 ```
@@ -123,3 +124,19 @@ Verify native profiles by ear, two-way USB and BLE MIDI, a test slot saved acros
 The [library adapter](../opengp150-core/src/performance/rig/library.rs) maps slot IDs onto two application gaps, [0x37e000, 0x400000) and [0x4ec000, 0x54c000). The loader application ends at or below 0x37002a. Both the R1–R4 journals and native SnapTone area stay outside this mapping. Each IR and the three combined OGL3 screens use one 4 KiB sector per copy. Each .ogfx has nine sectors per copy and each OPNM has two. The foreground verifies payload pages before publishing a checksummed header. A zero-length payload marks deletion. On boot it chooses the newest intact generation, including tombstones.
 
 Only load trusted plugins. Executable packages use the original OpenGP150 native ARM ABI. The USB library adapter accepts the three asset targets and rejects application updates. Use scripts/gp180.sh check to exercise the actual ARM firmware against synthetic NOR, including interrupted writes and damaged copies.
+
+## R5 desktop package on Apple Silicon
+
+Use a fresh shell at the repository root. The updater is a separate binary behind an opt-in Cargo feature. Build Suite with the default features. The packaging script expects the tested R5 BIN, verifies its digest, runs an offline transfer, and never opens a MIDI port.
+
+```sh
+export OPENGP150_GIT_HASH=aab601a4
+export RUSTFLAGS="--remap-path-prefix=$HOME=/home/build --remap-path-prefix=$PWD=."
+cargo test --locked --release -p opengp150
+cargo test --locked --release -p opengp150 --features gp180-update --bin gp180-update
+cargo build --locked --release -p opengp150 --bin gp150-suite
+cargo build --locked --release -p opengp150 --features gp180-update --bin gp180-update
+scripts/gp180-macos.sh /path/to/OpenGP180-R5.bin target/gp180-dist
+```
+
+For a different build use the packer's independent check and the digest of that exact file for an offline updater test. Keep the published R5 identity and hash reserved for R5.
