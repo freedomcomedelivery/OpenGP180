@@ -26,7 +26,7 @@
 
 The [R5 release](https://github.com/freedomcomedelivery/OpenGP180/releases/tag/gp180-r5) includes the firmware, **Suite and the USB updater for Apple Silicon Macs**, checksums and developer files. The updater installs the BIN. Suite edits the pedal after installation. The Mac apps are locally signed and have no Apple notarization.
 
-R5 was installed and tested on **one physical GP-180**. USB audio, Suite transfers and a cold start with NAM, IR and User FX in memory passed. [See exactly what was tested](docs/GP180-hardware.md). We could not get **wired MIDI IN over TRS** working with a Chocolate Plus. Battery percentage is unavailable.
+R5 was installed and tested on **one physical GP-180**. USB audio, Suite transfers and a cold start with NAM, IR and User FX in memory passed. [See exactly what was tested](docs/GP180-hardware.md). We couldn’t verify **wired MIDI IN over TRS** with a Chocolate Plus because we didn’t have a known-compatible cable on hand. Battery percentage is unavailable.
 
 ## For contributors
 

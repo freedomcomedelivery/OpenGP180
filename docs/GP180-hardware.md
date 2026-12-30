@@ -15,7 +15,7 @@
 
 The BIN and ELF in the R5 release are the files from the hardware test. The Mac executables were packaged from source with local build paths removed. The public USB updater uses the same transfer sequence, adds input checks and is restricted to the current boot layout. The release package was checked offline, including a complete simulated transfer. The repackaged Mac tools were not used to reflash the pedal.
 
-Earlier hardware checks below cover external EXP, charging, clocks, BLE and USB MIDI. The Chocolate Plus TRS link did not produce a confirmed MIDI message. Battery percentage and GP-150 recovery are unavailable. [Preset transfer formats](gp180/PLAY.md#preset-transfer-formats) are described in the player guide. Long transfers through a virtual CoreMIDI port sometimes timed out during emulator testing. The physical USB run completed.
+Earlier hardware checks below cover external EXP, charging, clocks, BLE and USB MIDI. We could not verify wired MIDI IN with the Chocolate Plus because we had no known-compatible TRS MIDI cable on hand. Battery percentage and GP-150 recovery are unavailable. [Preset transfer formats](gp180/PLAY.md#preset-transfer-formats) are described in the player guide. Long transfers through a virtual CoreMIDI port sometimes timed out during emulator testing. The physical USB run completed.
 
 ## Previous versions
 
@@ -33,7 +33,7 @@ The GP-180 bootloader acknowledged all 298 blocks, VERIFY and FINISH. The test u
 
 ### GP-180 compatibility notes for R1
 
-R1 keeps the E5 control and audio paths and the same nine-slot journal. The EJ diagnostic build temporarily added IRQ20 telemetry. With the 3.5 to 6.35 mm cable and a Chocolate Plus, reconnecting the plug produced UART errors. Pressing B three times with a stationary cable produced no new IRQ and no received byte. The wired path remains unverified.
+R1 keeps the E5 control and audio paths and the same nine-slot journal. The EJ diagnostic build temporarily added IRQ20 telemetry. With the 3.5 to 6.35 mm cable and a Chocolate Plus, reconnecting the plug produced UART errors. Pressing B three times with a stationary cable produced no new IRQ and no received byte. A known-compatible TRS MIDI cable was unavailable, so this test is inconclusive.
 
 With the controller on battery, the Mac MIDI driver disconnected from FootCtrlPlus, and GP-180 BT enabled before restarting the controller, EJ applied all 14 in-range Program Changes over direct BLE MIDI. The last three selected 1A, 1C and 1B. PC 46 arrived outside the supported range and left the active slot unchanged. Separate Mac tests passed 14 numbered CCs, 5 preset and bypass changes, and 27 SysEx replies.
 
