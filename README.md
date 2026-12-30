@@ -2,13 +2,15 @@
 
 **Open-source firmware and a desktop editor for the GP-180 guitar processor.** This is a hardware port of [GalangKangin’s OpenGP150](https://github.com/GalangKangin/OpenGP150). I built it for my own pedal and tested it there. If you have a GP-180 too, enjoy it, share your patches, and let us know how it goes.
 
-**[Download R5](https://github.com/freedomcomedelivery/OpenGP180/releases/tag/gp180-r5)** · [Install on macOS](docs/gp180/INSTALL.md) · [Player guide](docs/gp180/PLAY.md) · [Test results](docs/GP180-hardware.md) · [По-русски](docs/GP180.ru.md)
+**[Download R5.1](https://github.com/freedomcomedelivery/OpenGP180/releases/tag/gp180-r5.1)** · [Install on macOS](docs/gp180/INSTALL.md) · [Player guide](docs/gp180/PLAY.md) · [Test results](docs/GP180-hardware.md) · [По-русски](docs/GP180.ru.md)
 
 | Signal chain | Stomp | Live Set |
 | :---: | :---: | :---: |
 | ![Home screen and 12 signal blocks](docs/gp180/01-Home.png) | ![Stomp Deck with tap tempo on C](docs/gp180/23-Stomp.png) | ![Opening Riff with scene and tempo](docs/gp180/27-Setlist.png) |
 
-*R5 renderer captures with test presets. A fresh installation opens on 1A Punky.*
+*R5.1 renderer captures with test presets. A fresh installation opens on 1A Punky.*
+
+**New in R5.1** · The battery percentage appears below MASTER on Home and Live Set, and in Suite. A plus sign means the battery is actively charging. [See how to read the indicator](docs/gp180/PLAY.md#battery).
 
 ## What you can play
 
@@ -22,11 +24,11 @@
 ## Before you install
 
 > [!IMPORTANT]
-> **GP-180 only.** This is unofficial firmware. Installing it can erase user data or leave the pedal unable to boot. Back up your work first. Use the [GP-180 instructions](docs/gp180/INSTALL.md) and the R5 updater. Never use a GP-150 image, installer or recovery procedure on the GP-180.
+> **GP-180 only.** This is unofficial firmware. Installing it can erase user data or leave the pedal unable to boot. Back up your work first. Use the [GP-180 instructions](docs/gp180/INSTALL.md) and the GP-180 updater. Never use a GP-150 image, installer or recovery procedure on the GP-180.
 
-The [R5 release](https://github.com/freedomcomedelivery/OpenGP180/releases/tag/gp180-r5) includes the firmware, **Suite and the USB updater for Apple Silicon Macs**, checksums and developer files. The updater installs the BIN. Suite edits the pedal after installation. The Mac apps are locally signed and have no Apple notarization.
+The [R5.1 release](https://github.com/freedomcomedelivery/OpenGP180/releases/tag/gp180-r5.1) includes the firmware, **Suite and the USB updater for Apple Silicon Macs**, checksums and developer files. The updater installs the BIN. Suite edits the pedal after installation. The Mac apps are locally signed and have no Apple notarization.
 
-R5 was installed and tested on **one physical GP-180**. USB audio, Suite transfers and a cold start with NAM, IR and User FX in memory passed. [See exactly what was tested](docs/GP180-hardware.md). We couldn’t verify **wired MIDI IN over TRS** with a Chocolate Plus because we didn’t have a known-compatible cable on hand. Battery percentage is unavailable.
+R5 and R5.1 were tested on **one physical GP-180**. We checked USB audio, Suite transfers and a cold start with NAM, IR and User FX in memory on R5. On R5.1, Suite reported 81% and active charging. The three library slots were still populated. [See exactly what was tested](docs/GP180-hardware.md). We couldn’t verify **wired MIDI IN over TRS** with a Chocolate Plus because we didn’t have a known-compatible cable on hand.
 
 ## For contributors
 

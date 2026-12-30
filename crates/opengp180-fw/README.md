@@ -4,7 +4,7 @@
 
 This branch adds a GP-180 target to [OpenGP150 v0.6.2-hotfix.2](https://github.com/GalangKangin/OpenGP150/releases/tag/v0.6.2-hotfix.2) at `8655e3b0`. The upstream GP-150 build, recovery package, release workflow, desktop apps and Android app keep their existing entry points. The original project's GP-150 update instructions apply only to GP-150.
 
-**OpenGP180 R5.** Based on the E5 hardware profile. The USB product string, revision and boot layout are unchanged. R5 matches the 99 upstream factory presets and inherits R1 device settings. This target includes the synchronized display driver and the upstream OGPB build record. It omits the EJ register probe. See the [physical test record](../../docs/GP180-hardware.md) for the tested configurations and limitations. The wired TRS MIDI receiver has only passed emulation.
+**OpenGP180 R5.1.** Based on the E5 hardware profile. The USB product string, revision and boot layout are unchanged. R5 matches the 99 upstream factory presets and inherits R1 device settings. This target includes the synchronized display driver and the upstream OGPB build record. It omits the EJ register probe. See the [physical test record](../../docs/GP180-hardware.md) for the tested configurations and limitations. The wired TRS MIDI receiver has only passed emulation.
 
 ## Reproduce the checks without a pedal
 
@@ -56,13 +56,15 @@ scripts/gp180.sh pack /path/to/GP-180.bin target/gp180/OpenGP180.bin
 
 The first command writes an unstripped `target/gp180/OpenGP180.elf`. Only the second requires a local unmodified factory GP-180 V1.1.1 image. The [packer](../../tools/gp180-pack/README.md) checks its SHA-256 and creates a single HTFW application region. Choose a new output path if an older package is present. Neither command flashes a device. The temporary raw application is for emulation only.
 
-The R5 release retains its original build identity `aab601a4`. The public port commit [9225cff](https://github.com/freedomcomedelivery/OpenGP180/commit/9225cffddc20fdaf7ddc0869b6cfddfadd65b756) groups the development work into a single commit with the exact source tree `1dc63f8205726d499d7468bf4f7e3ca5f2c090cc`. The updater and publishing files were added separately. For an R5 rebuild, set these variables **before** building or packaging. Different build paths and toolchains may change the output bytes. For derivative builds use your own revision and build number. The commands target the board-specific Cargo workspace. Leave these overrides unset for upstream GP-150 builds.
+For an exact source reference, the [R5.1 firmware commit](https://github.com/freedomcomedelivery/OpenGP180/commit/720ac24463c94a68a655a4be0bbf378cf6d7768b) is `720ac244`. Set the following variables **before** the commands above for R5.1. Different build paths and toolchains can change the output bytes. For derivative builds use your own revision and build number. Leave these overrides unset for GP-150 builds.
 
 ```sh
-export OPENGP150_GIT_HASH=aab601a4
-export OPENGP150_RELEASE_VERSION=0.6.2-hotfix.2+gp180.r5 OPENGP150_BUILD_ID=2026123005
+export OPENGP150_GIT_HASH=720ac244
+export OPENGP150_RELEASE_VERSION=0.6.2+gp180.r5.1 OPENGP150_BUILD_ID=2026123006
 export CARGO_TARGET_THUMBV7EM_NONE_EABIHF_RUSTFLAGS="--remap-path-prefix=$HOME=/home/build --remap-path-prefix=$PWD=."
 ```
+
+For the earlier release use [the R5 build instructions](https://github.com/freedomcomedelivery/OpenGP180/blob/gp180-r5/crates/opengp180-fw/README.md).
 
 Keep the ELF and BIN together. Record the Rust version, source commit, build identity and file hashes. The shared build script uses the Git revision. For a source archive without Git metadata, set `OPENGP150_GIT_HASH` to the eight-character source revision used by the build. To compare GP-150 section sizes use the same revision string and toolchain on both sides.
 
@@ -125,18 +127,24 @@ The [library adapter](../opengp150-core/src/performance/rig/library.rs) maps slo
 
 Only load trusted plugins. Executable packages use the original OpenGP150 native ARM ABI. The USB library adapter accepts the three asset targets and rejects application updates. Use scripts/gp180.sh check to exercise the actual ARM firmware against synthetic NOR, including interrupted writes and damaged copies.
 
-## R5 desktop package on Apple Silicon
+## Battery monitor
 
-Use a fresh shell at the repository root. The updater is a separate binary behind an opt-in Cargo feature. Build Suite with the default features. The packaging script expects the tested R5 BIN, verifies its digest, runs an offline transfer, and never opens a MIDI port.
+Stock GP-180 firmware 1.1.1 uses ADC1_IN14 for the cell divider, channel index 6 in trigger 0. The [foreground conversion scheduler](src/gp180_input.rs) samples that channel between MASTER and external EXP conversions without using an ADC IRQ. The [monitor](src/gp180_battery.rs) reuses the GP-150 voltage conversion, trimmed mean and state-of-charge tracker. CH641 input and charging-path flags plus GPIO1[11] distinguish charging from power alone. The monitor never changes the charge mode.
+
+The panel and Suite consume the same telemetry. The 16-byte ID `OpenGP180-FW-R51` retains R5 discovery and adds a read-only extended diagnostics reply. Raw ADC value and millivolts are available there. The [ARM test](emulator/battery.py) checks a simulated cell voltage, start-up and missing data via the actual USB response handler. Additional host tests cover USB, DC and unplugging.
+
+## R5.1 desktop package on Apple Silicon
+
+Use a fresh shell at the repository root. The updater is a separate binary behind an opt-in Cargo feature. Build Suite with the default features. The packaging script expects the tested R5.1 BIN, verifies its digest, runs an offline transfer, and never opens a MIDI port.
 
 ```sh
-export OPENGP150_GIT_HASH=aab601a4
+export OPENGP150_GIT_HASH=720ac244
 export RUSTFLAGS="--remap-path-prefix=$HOME=/home/build --remap-path-prefix=$PWD=."
 cargo test --locked --release -p opengp150
 cargo test --locked --release -p opengp150 --features gp180-update --bin gp180-update
 cargo build --locked --release -p opengp150 --bin gp150-suite
 cargo build --locked --release -p opengp150 --features gp180-update --bin gp180-update
-scripts/gp180-macos.sh /path/to/OpenGP180-R5.bin target/gp180-dist
+scripts/gp180-macos.sh /path/to/OpenGP180-R5.1.bin target/gp180-dist
 ```
 
-For a different build use the packer's independent check and the digest of that exact file for an offline updater test. Keep the published R5 identity and hash reserved for R5.
+For a different build use the packer's independent check and the digest of that exact file for an offline updater test. Keep each published identity and hash reserved for its release.

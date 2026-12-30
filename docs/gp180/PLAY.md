@@ -1,8 +1,14 @@
-# Playing OpenGP180 R5
+# Playing OpenGP180 R5.1
 
-[Installation](INSTALL.md) · [Download R5](https://github.com/freedomcomedelivery/OpenGP180/releases/tag/gp180-r5) · [Подробное руководство на русском](../GP180.ru.md)
+[Installation](INSTALL.md) · [Download R5.1](https://github.com/freedomcomedelivery/OpenGP180/releases/tag/gp180-r5.1) · [Подробное руководство на русском](../GP180.ru.md)
 
 Start with MASTER down. On a fresh installation **1A Punky** is the high-gain example from OpenGP150. Press **B** for a clean sound. The other 98 slots start with the same clean preset and save independently. Raise MASTER slowly. It controls the overall output. The three knobs under the screen change the selected block.
+
+## Battery
+
+![Live Set with the charging indicator at a simulated 73 percent](38-Battery-Charging.png)
+
+On Home and Live Set, look below MASTER. The sample screen shows **73%+** with charging active. The value is an estimate from the cell voltage. Give it about two seconds after power-on. It changes gradually to avoid jumps when you plug in USB. A cable can supply power without actively charging the battery. The plus sign follows the charger status.
 
 ## Save your first sound
 

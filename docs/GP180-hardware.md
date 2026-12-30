@@ -1,3 +1,15 @@
+# OpenGP180 R5.1 on a physical GP-180
+
+**Build 2026123006 · 720ac244**. We installed the release BIN on the same GP-180 using the publicly distributed R5 updater on an Apple Silicon Mac. The bootloader acknowledged all 360 blocks, VERIFY and FINISH. After boot the pedal reported `OpenGP180-FW-R51` and the expected build ID.
+
+| Observation | Result |
+| --- | --- |
+| USB telemetry and extended diagnostics | Both reported 81% with charging active. Samples of 2624–2625 ADC counts corresponded to 4145–4146 mV. The charge-compensated voltage estimate was about 4005 mV. This is a voltage-based estimate, without an independent capacity measurement. |
+| Power and audio | CH641 status 0x03, flags 0x73, 186 replies for 186 requests. Audio blocks advanced with zero late blocks in the observed interval. |
+| Upgrade | P001 active and unedited. NAM 15, IR 10 and User FX 8 remained populated. External EXP calibration and Auto Save survived. No test preset was written. |
+
+Host tests exercise the start-up delay, invalid readings, charger input, separate MASTER and EXP values, plus partial redraws on the standard and custom screens. Both GP-150 builds matched all 93 upstream comparison frames. A simulated ADC sample of 2425 gave 3830 mV and 57% over the ARM USB interface. Saturation returned the display to the unknown state. [Battery implementation](../crates/opengp180-fw/README.md#battery-monitor)
+
 # OpenGP180 R5 on a physical GP-180
 
 **Build 2026123005 · R5 · aab601a4**. One GP-180 and one Apple Silicon Mac. The version printed by the running firmware is independent of the USB MIDI name OpenGP180 C1. [Install R5](gp180/INSTALL.md) · [Player guide](gp180/PLAY.md)
@@ -15,7 +27,7 @@
 
 The BIN and ELF in the R5 release are the files from the hardware test. The Mac executables were packaged from source with local build paths removed. The public USB updater uses the same transfer sequence, adds input checks and is restricted to the current boot layout. The release package was checked offline, including a complete simulated transfer. The repackaged Mac tools were not used to reflash the pedal.
 
-Earlier hardware checks below cover external EXP, charging, clocks, BLE and USB MIDI. We could not verify wired MIDI IN with the Chocolate Plus because we had no known-compatible TRS MIDI cable on hand. Battery percentage and GP-150 recovery are unavailable. [Preset transfer formats](gp180/PLAY.md#preset-transfer-formats) are described in the player guide. Long transfers through a virtual CoreMIDI port sometimes timed out during emulator testing. The physical USB run completed.
+Earlier hardware checks below cover external EXP, charging, clocks, BLE and USB MIDI. We could not verify wired MIDI IN with the Chocolate Plus because we had no known-compatible TRS MIDI cable on hand. R5 lacked the battery reading added in R5.1. GP-150 recovery is incompatible. [Preset transfer formats](gp180/PLAY.md#preset-transfer-formats) are described in the player guide. Long transfers through a virtual CoreMIDI port sometimes timed out during emulator testing. The physical USB run completed.
 
 ## Previous versions
 

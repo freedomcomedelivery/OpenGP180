@@ -19,7 +19,7 @@
 	<key>CFBundleShortVersionString</key>
 	<string>0.6.2</string>
 	<key>CFBundleVersion</key>
-	<string>2026123005</string>
+	<string>2026123006</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Connect to compatible MIDI devices when you choose Bluetooth.</string>
 	<key>NSHighResolutionCapable</key>

@@ -1,13 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
-# Package the R5 Mac tools with an existing official R5 release BIN.
+# Package the R5.1 Mac tools with an existing official R5.1 release BIN.
 # Run at the repository root after building the two desktop binaries.
 set -eu
 test "$(uname -sm)" = "Darwin arm64"
-test "$#" = 2 || { echo "usage: $0 OpenGP180-R5.bin OUTDIR" >&2; exit 2; }
-digest=02a6c9e05f8e776ef58d615467b340c9bdfb1ca72c41d14c21edc05cbaa8ee38
+test "$#" = 2 || { echo "usage: $0 OpenGP180-R5.1.bin OUTDIR" >&2; exit 2; }
+digest=020bf361f0b6bd886971c4d5db10d24ddb1ba3be9dc822307f8c6601263d1d85
 target="${CARGO_TARGET_DIR:-$PWD/target}/release"
-name=OpenGP180-R5
+name=OpenGP180-R5.1
 zipfile="$name-macOS-arm64.zip"
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
@@ -24,9 +24,9 @@ cp assets/AppIcon.icns "$app/Contents/Resources/"
 cp "$1" "$root/$name.bin"
 cp "$target/gp180-update" LICENSE CREDITS.md "$root/"
 for doc in INSTALL INSTALL.ru; do
-    sed -e 's|](INSTALL|](https://github.com/freedomcomedelivery/OpenGP180/blob/gp180-r5/docs/gp180/INSTALL|g' \
-        -e 's|](PLAY.md)|](https://github.com/freedomcomedelivery/OpenGP180/blob/gp180-r5/docs/gp180/PLAY.md)|g' \
-        -e 's|](../GP180.ru.md)|](https://github.com/freedomcomedelivery/OpenGP180/blob/gp180-r5/docs/GP180.ru.md)|g' \
+    sed -e 's|](INSTALL|](https://github.com/freedomcomedelivery/OpenGP180/blob/gp180-r5.1/docs/gp180/INSTALL|g' \
+        -e 's|](PLAY.md)|](https://github.com/freedomcomedelivery/OpenGP180/blob/gp180-r5.1/docs/gp180/PLAY.md)|g' \
+        -e 's|](../GP180.ru.md)|](https://github.com/freedomcomedelivery/OpenGP180/blob/gp180-r5.1/docs/GP180.ru.md)|g' \
         "docs/gp180/$doc.md" > "$root/$doc.md"
 done
 for exe in "$app/Contents/MacOS/gp150-suite" "$root/gp180-update"; do
