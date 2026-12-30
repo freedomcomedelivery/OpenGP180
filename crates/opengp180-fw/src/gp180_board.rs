@@ -207,7 +207,7 @@ unsafe fn pins() {
         gpio(GPIO1, io::CODEC_GPIO1_RESET, 0x12c, 0x1b0b0, Some(false));
         gpio(GPIO1, 24, 0x11c, 0, None);
         gpio(GPIO1, 26, 0x124, 0, None);
-        gpio(GPIO1, 11, 0x0e8, 0, None); // raw pin only, no battery inference
+        gpio(GPIO1, 11, 0x0e8, 0, None); // active-high charger status
         for (pin, mux, dir) in [
             (11, 0x168, Some(false)),
             (14, 0x174, Some(false)),
@@ -440,6 +440,7 @@ unsafe fn run() -> ! {
         let mut enc = [EncoderFilter::default(); 4];
         jack::init();
         let mut power_ctl = crate::gp180_power::Power::new();
+        let mut battery = crate::gp180_battery::Battery::default();
         let mut last_rx = (false, 0, 0);
         let mut fs_mode = 255;
         let mut fs_ready = false;
@@ -856,10 +857,12 @@ unsafe fn run() -> ! {
             ms = ms.wrapping_add(cycles / per_ms);
             let (mode, charge) = engine::brief(|n| (n.global.cpu_mode, n.global.usb_charge));
             if power_ctl.poll(ms, mode, charge) {
+                battery.clock_step();
                 fractional_cycles = (fractional_cycles as u64
                     * (clocks::current_cpu_hz() / 1000) as u64
                     / per_ms as u64) as u32;
             }
+            battery.poll(ms, master.cell.take());
         }
     }
 }

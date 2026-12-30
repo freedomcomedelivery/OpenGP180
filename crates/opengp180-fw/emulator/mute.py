@@ -58,6 +58,10 @@ class Mixer(Performance):
         # ADC1_IN8 between both rails and prove it never drives MASTER.
         assert self.get(ADC) == 8
         assert self.conversion(4095 if self.ms & 4 else 0) == vol
+        if self.get(ADC) == 14:
+            # Cell sampling must never move the output level.
+            assert self.conversion(2510) == vol
+            self.cell_samples += 1
         assert self.get(ADC) == 12
         return vol
 
@@ -65,6 +69,7 @@ class Mixer(Performance):
         self.in_audio = True
         self.saved = self.cpu.context_save()
         self.ms = 10_000
+        self.cell_samples = 0
         self.half = 0
         assert 0x20000000 <= self.master < 0x20008000
         self.set32(ADC+0x48, 0x21)
@@ -83,6 +88,8 @@ class Mixer(Performance):
         (self.volume, size), = reads
         assert size == 1 and self.get(self.volume, 1) == 35
         assert self.get(ADC) == 8 and self.conversion(2048) == 35
+        assert self.get(ADC) == 14 and self.conversion(2450) == 35
+        assert self.get(ADC) == 12
         self.irq = self.get(26*4)
         self.rx, self.tx = self.get(RX+16), self.get(TX)
         self.settings = self.find("::gp180_audio::SETTINGS")
@@ -148,6 +155,8 @@ class Mixer(Performance):
                 assert not any(stereo)
         assert first and first <= 40 and not any(self.cpu.mem_read(self.tx, 1024))
         assert slow or first == 40
+        if slow:
+            assert self.cell_samples > 1
         print(f"PASS {'bypass' if bypass else 'processed'}, "
               f"{'ADC sweep' if slow else '100 to 0 step'}, gain=0 in block {first}, "
               "both stereo DMA halves remain zero")

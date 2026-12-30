@@ -373,6 +373,7 @@ pub struct Link {
     rx: Receiver<Result<RxEvent, String>>,
     // The USB label alone never enables assignments or library writes.
     gp180_revision: u8,
+    gp180_ext_diag: bool,
     next_tag: u8,
     last_rx_tag: Arc<AtomicU8>,
     pending_scene_syncs: Vec<SceneSyncEvent>,
@@ -501,6 +502,7 @@ impl Link {
             port_name,
             session_mode: None,
             gp180_revision: 0,
+            gp180_ext_diag: false,
             transport,
             rx,
             next_tag: 1,
@@ -639,7 +641,8 @@ impl Link {
             CMD_CUSTOM_MIDI_STOMP | CMD_CUSTOM_MIDI_CC_MAP | CMD_CUSTOM_MIDI_DIAG
             | CMD_CUSTOM_CTRL_MAP | opengp150_core::CMD_CUSTOM_SETLIST | CMD_CUSTOM_GLOBAL | CMD_CUSTOM_DRUM
         );
-        if gp180 && !global_read && !r4_command && !r5_command && !matches!(cmd,
+        let power_read = self.gp180_ext_diag && sub == 3 && cmd == CMD_CUSTOM_EXT_DIAG && payload.is_empty();
+        if gp180 && !power_read && !global_read && !r4_command && !r5_command && !matches!(cmd,
             CMD_SESSION_OPEN | CMD_CUSTOM_INFO | CMD_CUSTOM_TELEMETRY | CMD_PRESET_READ
             | CMD_PRESET_SAVE | CMD_PRESET_RENAME | CMD_FX_POWER | CMD_FX_SELECT | CMD_FX_PARAM
             | CMD_CHAIN_ORDER | CMD_CUSTOM_SLOT_ROUTES | CMD_CUSTOM_SCENES | CMD_CUSTOM_PRESET_NAMES
@@ -1572,6 +1575,7 @@ impl TargetLink {
         let info = CustomFwInfo::decode(&pkt.body)
             .ok_or_else(|| "invalid CustomFwInfo reply (target may run stock firmware)".to_string())?;
         if let Self::Hardware(link) = self {
+            link.gp180_ext_diag = &info.banner == b"OpenGP180-FW-R51" && !link.is_ble() && link.session_mode == Some(1);
             link.gp180_revision = if gp180_port(&link.port_name)
                 && !link.is_ble() && link.session_mode == Some(1)
             {

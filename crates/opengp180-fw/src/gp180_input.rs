@@ -15,6 +15,18 @@ use crate::{
     gp180_board::{get, mask, put},
 };
 
+// Stock 1.1.1 uses trigger 0 slot 6 for the battery divider (0x4904).
+// Keep the completed channel with the conversion. A jack mode change must
+// never turn a late expression or cell voltage reading into a volume change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+enum Channel {
+    #[default]
+    Volume = 12,
+    Expression = 8,
+    Battery = 14,
+}
+
 #[derive(Default)]
 pub struct Master {
     filtered: u16,
@@ -22,7 +34,9 @@ pub struct Master {
     level: Option<u8>,
     exp: Option<u16>,
     exp_enabled: bool,
-    reading_exp: bool,
+    channel: Channel,
+    last_cell_ms: u32,
+    pub cell: Option<u16>,
     #[cfg(target_os = "none")]
     last_ms: u32,
     #[cfg(target_os = "none")]
@@ -55,6 +69,9 @@ impl Master {
             mask(0x401b_8004, 1 << 19, 0); // GPIO1[19] input
             put(0x401f_82f8, 0); // GPIO_AD_B1_03, no pulls
             put(0x401f_8108, 0x15);
+            mask(0x401b_8004, 1 << 25, 0); // GPIO_AD_B1_09, ADC1_IN14
+            put(0x401f_8310, 0); // analog input, no pull
+            put(0x401f_8120, 0x15);
             put(ADC, 31); // Stop any previous HC0 conversion.
             put(ADC + 0x44, 0xe338 & !(1 << 13)); // Stock CFG, software trigger.
             put(ADC + 0x4c, 2); // Clear CALF (W1C).
@@ -85,19 +102,34 @@ impl Master {
             let sample = (get(ADC + 0x24) & 0xfff) as u16;
             if !self.calibrated {
                 self.calibrated = true; // Discard calibration conversion.
-                put(ADC, 12);
+                put(ADC, Channel::Volume as u32);
                 return false;
             }
-            let completed_exp = self.reading_exp;
-            self.reading_exp = !completed_exp && self.exp_enabled;
-            put(ADC, if self.reading_exp { 8 } else { 12 });
-            if completed_exp {
-                self.filter_exp(sample);
-                false
-            } else {
-                self.update(sample, volume)
-            }
+            let completed = self.channel;
+            self.channel = self.next_channel(ms);
+            put(ADC, self.channel as u32);
+            self.accept(completed, sample, volume)
         }
+    }
+
+    fn next_channel(&mut self, ms: u32) -> Channel {
+        if self.channel == Channel::Volume && self.exp_enabled {
+            Channel::Expression
+        } else if self.channel != Channel::Battery && ms.wrapping_sub(self.last_cell_ms) >= 20 {
+            self.last_cell_ms = ms;
+            Channel::Battery
+        } else {
+            Channel::Volume
+        }
+    }
+
+    fn accept(&mut self, channel: Channel, sample: u16, volume: &mut u8) -> bool {
+        match channel {
+            Channel::Volume => return self.update(sample, volume),
+            Channel::Expression => self.filter_exp(sample),
+            Channel::Battery => self.cell = Some(sample),
+        }
+        false
     }
 
     fn filter_exp(&mut self, raw: u16) {
@@ -168,6 +200,35 @@ impl Master {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_sampling_isolated_from_both_controls_and_clock_wrap() {
+        let mut m = Master::default();
+        m.last_cell_ms = u32::MAX - 12;
+        let mut vol = 35;
+        for step in 0..220u32 {
+            m.exp_enabled = step % 7 != 0;
+            let now = (u32::MAX - 10).wrapping_add(step);
+            let completed = m.channel;
+            m.channel = m.next_channel(now);
+            let value = match completed {
+                Channel::Volume => 1460,
+                Channel::Expression => 385,
+                Channel::Battery => 2512,
+            };
+            assert!(!m.accept(completed, value, &mut vol));
+            assert_eq!(vol, 35);
+            assert!(m.exp.is_none_or(|raw| raw == 385));
+            assert_eq!(
+                m.cell.take(),
+                (completed == Channel::Battery).then_some(2512)
+            );
+            if completed == Channel::Battery {
+                assert_eq!(m.channel, Channel::Volume);
+            }
+        }
+        assert!(m.last_cell_ms > 170);
+    }
 
     #[test]
     fn expression_filter_starts_at_the_input_and_ignores_in_flight_midi_samples() {

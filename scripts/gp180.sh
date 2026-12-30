@@ -61,6 +61,7 @@ trap 'if [ -f "$tmp/app.raw" ]; then unlink "$tmp/app.raw"; fi; rmdir "$tmp"' EX
 "$python" -B "$fw/emulator/suite.py" "$elf" "$tmp/app.raw"
 "$python" -B "$fw/emulator/library.py" "$elf" "$tmp/app.raw"
 "$python" -B "$fw/emulator/midi_assignments.py" "$elf" "$tmp/app.raw"
+"$python" -B "$fw/emulator/battery.py" "$elf" "$tmp/app.raw"
 "$python" -B "$fw/emulator/mute.py" "$elf" "$tmp/app.raw"
 "$python" -B "$fw/emulator/trs.py" "$elf"
 "$python" -B "$fw/emulator/trs_controls.py" "$elf"

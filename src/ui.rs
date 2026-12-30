@@ -4508,8 +4508,10 @@ impl OpenGp150App {
 
                         if tel.battery_pct <= 100 || tel.battery_pct == 255 {
                             let calibrating = tel.battery_pct == 255;
+                            let model = if self.gp180_connected() { "GP-180" } else { "GP-150" };
                             let chg_state = self
                                 .custom_ext_diag
+                                .filter(|_| !self.gp180_connected())
                                 .map(|e| PmuChargeState::from_u8(e.pmu_chg_state));
                             let actively_chg = chg_state
                                 .map(|s| s == PmuChargeState::ChargingCcCv)
@@ -4576,12 +4578,12 @@ impl OpenGp150App {
                                 bat_col,
                             );
                             resp.on_hover_text(if calibrating {
-                                "GP-150 Battery: Calibrating...".to_string()
+                                format!("{model} battery is calibrating or unavailable")
                             } else if let Some(st) = chg_state {
-                                format!("GP-150 Battery: {}% ({})", tel.battery_pct, st.label())
+                                format!("{model} battery {}% ({})", tel.battery_pct, st.label())
                             } else {
                                 format!(
-                                    "GP-150 Battery: {}%{}",
+                                    "{model} battery {}%{}",
                                     tel.battery_pct,
                                     if tel.battery_charging { " (Charging)" } else { "" }
                                 )

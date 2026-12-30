@@ -64,6 +64,8 @@ mod gp180_fx;
 #[cfg(any(test, target_os = "none"))]
 mod gp180_input;
 #[cfg(any(test, target_os = "none"))]
+mod gp180_battery;
+#[cfg(any(test, target_os = "none"))]
 mod gp180_lcd;
 #[cfg(target_os = "none")]
 mod gp180_lcd_dma;

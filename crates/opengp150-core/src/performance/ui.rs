@@ -196,6 +196,8 @@ struct Frame {
     master: u8,
     snap: [u8; 3],
     bt: bool,
+    battery_pct: u8,
+    battery_charging: bool,
     exp_pct: u8,
     exp_raw: u16,
     exp2_pct: u8,
@@ -236,6 +238,8 @@ impl Frame {
             master: 0,
             snap: [0; 3],
             bt: false,
+            battery_pct: 255,
+            battery_charging: false,
             exp_pct: 0,
             exp_raw: 0,
             exp2_pct: 0,
@@ -1619,6 +1623,8 @@ impl Ui {
         f.looper = Some(node.looper_status());
         f.dirty = dirty || p.bank_data(p.bank)[p.preset as usize] != patch;
         f.bt = p.bluetooth;
+        f.battery_pct = node.battery_pct;
+        f.battery_charging = node.battery_charging;
         // The only pedal drives the external route and the generic EXP widget.
         f.exp_raw = node.exp2_raw;
         f.exp2_raw = node.exp2_raw;
@@ -1792,8 +1798,8 @@ impl Ui {
             custom_params: Some(&f.params),
             preset_dirty: f.dirty,
             gr_db_x10: f.gr,
-            battery_pct: 255,
-            battery_charging: false,
+            battery_pct: f.battery_pct,
+            battery_charging: f.battery_charging,
             stomp_active_mask: f.stomp,
             midi_learn_active: f.learning,
             clock_bpm: f.tempo,
@@ -2476,6 +2482,49 @@ mod tests {
             );
         });
     }
+    #[test]
+    fn battery_changes_only_its_field_and_clears_the_previous_value() {
+        fn sweep(x: &mut Panel, [left, top, right, bottom]: [usize; 4]) {
+            x.node.battery_pct = 255;
+            x.node.battery_charging = false;
+            x.capture(x.ui.page, "");
+            // Include 255 → 100 (distinct cache keys), charging alone and
+            // proportional labels shrinking from "100%+" to "9%" and "0%".
+            for (pct, charging) in [(100, false), (100, true), (9, false), (0, false), (255, false)] {
+                let old = x.lcd.0.clone();
+                x.node.battery_pct = pct;
+                x.node.battery_charging = charging;
+                x.check_incremental("battery readout");
+                assert!(old != x.lcd.0, "missing battery change on {:?}", x.ui.page);
+                for (i, _) in old.iter().zip(&x.lcd.0).enumerate().filter(|(_, (a, b))| a != b) {
+                    assert!((left..right).contains(&(i % 320)) && (top..bottom).contains(&(i / 320)),
+                        "battery overlapped another control at {},{} on {:?}", i % 320, i / 320, x.ui.page);
+                }
+            }
+        }
+        exercise(|x| {
+            sweep(x, [261, 15, 320, 26]);
+            x.mode(4);
+            sweep(x, [261, 15, 320, 26]);
+            x.node.battery_pct = 73;
+            x.node.battery_charging = true;
+            x.capture(UiPage::SetlistDeck, "38-Battery-Charging");
+            x.mode(1);
+            sweep(x, [261, 9, 320, 20]);
+            x.mode(0);
+            x.node.global.startup_view = core150::STARTUP_VIEW_SIMPLIFIED;
+            sweep(x, [265, 11, 319, 22]);
+            x.node.global.startup_view = core150::STARTUP_VIEW_CUSTOM;
+            for (template, bounds) in [(0, [248, 17, 316, 28]), (3, [281, 4, 316, 28])] {
+                x.node.set_custom_lcd_screen(0, CustomLcdLayout::factory_template(template));
+                x.node.pending_lcd_view_activate = true;
+                x.scan(0, 0, 0, 0);
+                assert_eq!(x.ui.page, UiPage::CustomMain);
+                sweep(x, bounds);
+            }
+        });
+    }
+
     #[test]
     fn live_set_header_does_not_mix_bpm_with_telemetry() {
         exercise(|x| {

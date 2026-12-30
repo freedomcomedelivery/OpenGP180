@@ -149,7 +149,7 @@ impl<H: Platform> Rig<H> {
             og::CMD_CUSTOM_INFO => {
                 let mut info = CustomFwInfo::open_default();
                 info.banner[..12].copy_from_slice(b"OpenGP180-FW");
-                info.banner[12..15].copy_from_slice(b"-R5");
+                info.banner[12..].copy_from_slice(b"-R51");
                 info.capabilities |= CustomFwInfo::USB_FX_LOOP;
                 let mut out = [0; CustomFwInfo::WIRE_LEN];
                 info.encode(&mut out);
@@ -158,6 +158,11 @@ impl<H: Platform> Rig<H> {
             og::CMD_CUSTOM_NAM_DIAG => {
                 let mut out = [0; og::CustomNamDiag::WIRE_LEN];
                 H::brief(|n| n.nam_diag().encode(&mut out));
+                send(&out);
+            }
+            og::CMD_CUSTOM_EXT_DIAG if body.is_empty() => {
+                let mut out = [0; og::CustomExtDiag::WIRE_LEN];
+                H::brief(|n| n.ext_diag()).encode(&mut out);
                 send(&out);
             }
             og::CMD_CUSTOM_TELEMETRY => {

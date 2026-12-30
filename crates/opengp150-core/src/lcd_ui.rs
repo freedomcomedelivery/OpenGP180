@@ -1566,6 +1566,54 @@ fn draw_h_bar<S: LcdSink>(sink: &mut S, x: u16, y: u16, w: u16, h: u16, fill_w: 
     }
 }
 
+/// The GP-180 also shows MASTER, so the battery has one small text line.
+/// Keep unknown readings distinct from full charge and clear any wider old value.
+fn draw_gp180_battery<S: LcdSink>(
+    sink: &mut S,
+    state: &LcdUiState<'_>,
+    x: u16,
+    y: u16,
+    width: u16,
+    bg: u16,
+) {
+    let pct = state.battery_pct;
+    let charging = state.battery_charging;
+    let color = match pct {
+        _ if charging => UI_MATTE_ACCENT,
+        0..=20 => UI_MATTE_SEM_WARN,
+        21..=50 => UI_MATTE_SEM_EDIT,
+        51..=100 => UI_MATTE_SEM_OK,
+        _ => UI_MATTE_TEXT_SEC,
+    };
+    let mut label = *b"--%       ";
+    let mut len = if pct <= 100 {
+        fmt_u16_trimmed(pct as u16, b"%", &mut label)
+    } else {
+        3
+    };
+    if charging {
+        label[len] = b'+';
+        len += 1;
+    }
+    clear_text_field(sink, x, y, x + width, bg, 1);
+    // Small Inter renders "100%+" in 35 px. LCD Maker can have less room.
+    let icon = if width >= 54 { 19 } else { 0 };
+    if icon != 0 {
+        draw_box_outline(sink, x, y + 1, 13, 9, 1, color);
+        lcd_draw_rect(sink, x + 13, y + 3, 2, 5, color);
+        if pct <= 100 {
+            let fill = (u16::from(pct) * 9 + 50) / 100;
+            lcd_draw_rect(sink, x + 2, y + 3, fill, 5, color);
+        }
+    }
+    if charging && measure_aa_text_width(&label[..len], 1) > width - icon {
+        len -= 1;
+    }
+    if measure_aa_text_width(&label[..len], 1) <= width - icon {
+        lcd_draw_bytes(sink, x + icon, y, &label[..len], color, bg, 1);
+    }
+}
+
 /// Draws the live stereo audio meter bar (`x = 12..146`) and CLIP/LIVE badge inside the Home bottom deck.
 #[allow(clippy::too_many_arguments)]
 #[allow(unused_unsafe)]
@@ -2640,11 +2688,19 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
         let (_, _, prev_bat_col) = bat_style(prev.battery_pct, prev.battery_charging);
         #[cfg(feature = "gp180-board")]
         if let Some(p) = live {
+            // Two 11 px lines, below the edge meter and above the y=26 border.
+            // Keep clear of Live Set (x < 224) and the DSP meter (226..254).
             if !is_fullscreen_page && !simplified_home && (redraw_all || previous.map(|v| v.master) != Some(p.master)) {
                 let mut value = *b"MST 000%";
                 format_u16_pad(p.master.min(100) as u16, &mut value[4..7], 3);
-                lcd_draw_rect(sink, 260, hdr_y_sm, 60, 10, TOP_BG);
-                lcd_draw_bytes(sink, 261, hdr_y_sm, &value, if p.master == 0 { AMBER } else { WHITE }, TOP_BG, 1);
+                clear_text_field(sink, 260, 4, 320, TOP_BG, 1);
+                lcd_draw_bytes(sink, 261, 4, &value, if p.master == 0 { AMBER } else { WHITE }, TOP_BG, 1);
+            }
+            if !is_fullscreen_page && !simplified_home && (redraw_all
+                || state.battery_pct != prev.battery_pct
+                || state.battery_charging != prev.battery_charging)
+            {
+                draw_gp180_battery(sink, state, 261, 15, 59, TOP_BG);
             }
         }
         if !gp180 && !is_fullscreen_page && !simplified_home && (redraw_all
@@ -3115,16 +3171,16 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     if let Some(p) = live {
                         if panel_fresh || previous.map(|v| (v.bypass, v.exp)) != Some((p.bypass, p.exp)) {
                             let mut value = *b"EXP:000%";
-                            let label = if p.bypass {
+                            let label: &[u8] = if p.bypass {
                                 b"BYPASS  "
                             } else if let Some(pct) = p.exp {
                                 format_u16_pad(pct as u16, &mut value[4..7], 3);
                                 &value
                             } else {
-                                b"GP180 R5"
+                                b"GP180 R5.1"
                             };
-                            lcd_draw_rect(sink, 198, 177, 56, 11, TOP_BG);
-                            lcd_draw_bytes(sink, 198, 177, label, if p.bypass { AMBER } else { CYAN }, TOP_BG, 1);
+                            clear_text_field(sink, 190, 177, 254, TOP_BG, 1);
+                            lcd_draw_bytes(sink, 190, 177, label, if p.bypass { AMBER } else { CYAN }, TOP_BG, 1);
                         }
                     }
                     if !gp180 && (panel_fresh
@@ -4892,6 +4948,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                     || state.active_scene != prev.active_scene
                     || state.clock_bpm != prev.clock_bpm
                     || state.battery_pct != prev.battery_pct
+                    || (gp180 && state.battery_charging != prev.battery_charging)
                     || state.tap_tempo_active != prev.tap_tempo_active
                     || state.tap_blink_on != prev.tap_blink_on
                     || state.midi_learn_active != prev.midi_learn_active
@@ -4927,17 +4984,13 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             TOP_BG,
                             1,
                         );
-                        let mut bat_buf = *b"100%";
-                        format_u16_pad((state.battery_pct.min(100)) as u16, &mut bat_buf[0..3], 3);
-                        lcd_draw_bytes(
-                            sink,
-                            288,
-                            FSSD_HEADER_Y + 5,
-                            if gp180 { b" 180" } else { &bat_buf },
-                            if state.battery_pct <= 20 { RED } else { GREEN },
-                            TOP_BG,
-                            1,
-                        );
+                        if gp180 {
+                            draw_gp180_battery(sink, state, 261, FSSD_HEADER_Y + 5, 59, TOP_BG);
+                        } else {
+                            let mut bat_buf = *b"100%";
+                            format_u16_pad(state.battery_pct.min(100) as u16, &mut bat_buf[0..3], 3);
+                            lcd_draw_bytes(sink, 288, FSSD_HEADER_Y + 5, &bat_buf, if state.battery_pct <= 20 { RED } else { GREEN }, TOP_BG, 1);
+                        }
                     }
                 }
 
@@ -5518,7 +5571,7 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                         l1.push_bytes(b" | GPL-3.0");
 
                         let mut l2 = HelpLineBuf::new();
-                        l2.push_bytes(if gp180 { b"Target   : GP-180 R5" } else { b"Target   : GP-150 (i.MX-RT1062)" });
+                        l2.push_bytes(if gp180 { b"Target   : GP-180 R5.1" } else { b"Target   : GP-150 (i.MX-RT1062)" });
 
                         let mut l3 = HelpLineBuf::new();
                         l3.push_bytes(if gp180 { b"Core     : Cortex-M7F | GP-180" } else { b"Core/Pkg : Cortex-M7F | HTFW v1 | OGPF" });
@@ -5570,6 +5623,9 @@ pub fn render_ui_frame<S: LcdSink>(sink: &mut S, cache: &mut UiRenderCache, stat
                             if *dirty {
                                 let ly = 68 + (li as u16) * 17;
                                 let col = if li < 2 { CYAN } else { WHITE };
+                                if gp180 && li == 6 {
+                                    clear_text_field(sink, 16, ly, 311, CARD_BG, 1);
+                                }
                                 lcd_draw_bytes(sink, 16, ly, line, col, CARD_BG, 1);
                             }
                         }
@@ -6960,6 +7016,7 @@ fn render_simplified_home<S: LcdSink>(
             || state.active_scene != prev.active_scene
             || state.clock_bpm != prev.clock_bpm
             || state.battery_pct != prev.battery_pct
+            || (gp180 && state.battery_charging != prev.battery_charging)
             || state.bt_active != prev.bt_active
             || state.usb_configured != prev.usb_configured
         {
@@ -6987,10 +7044,13 @@ fn render_simplified_home<S: LcdSink>(
             lcd_draw_bytes(sink, 144, 11, &bpm_buf, CYAN, TOP_BG, 1);
             lcd_draw_bytes(sink, 224, 11, b"BT", if state.bt_active { BLUE } else { BORDER }, TOP_BG, 1);
             lcd_draw_bytes(sink, 244, 11, b"USB", if state.usb_configured { GREEN } else { MUTED }, TOP_BG, 1);
-            let mut bbuf = *b"100%";
-            format_u16_pad(state.battery_pct.min(100) as u16, &mut bbuf[0..3], 3);
-            if gp180 { bbuf = *b" -- "; }
-            lcd_draw_bytes(sink, 286, 11, &bbuf, if state.battery_pct <= 20 { RED } else { GREEN }, TOP_BG, 1);
+            if gp180 {
+                draw_gp180_battery(sink, state, 265, 11, 54, TOP_BG);
+            } else {
+                let mut bbuf = *b"100%";
+                format_u16_pad(state.battery_pct.min(100) as u16, &mut bbuf[0..3], 3);
+                lcd_draw_bytes(sink, 286, 11, &bbuf, if state.battery_pct <= 20 { RED } else { GREEN }, TOP_BG, 1);
+            }
         }
 
         if redraw_all
@@ -7627,7 +7687,12 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
                 fnv_u8(&mut h, u8::from(state.usb_configured));
                 fnv_u8(&mut h, state.cpu_pct.min(100));
                 fnv_u8(&mut h, state.dsp_warn);
-                fnv_u8(&mut h, state.battery_pct.min(100));
+                if gp180 {
+                    fnv_u8(&mut h, state.battery_pct);
+                    fnv_u8(&mut h, state.battery_charging as u8);
+                } else {
+                    fnv_u8(&mut h, state.battery_pct.min(100));
+                }
             }
             crate::LcdWidgetKind::ScenePills => {
                 fnv_u8(&mut h, state.active_scene.min(3));
@@ -7826,27 +7891,43 @@ fn render_custom_lcd_page_cached<S: LcdSink>(
                 }
                 crate::LcdWidgetKind::StatusIcons => {
                     lcd_draw_rect(sink, x, y, rw, rh, fill_card);
-                    let ty = y + (rh.saturating_sub(7)) / 2;
+                    // Reserve 35 px for 100%+. The narrow 68x22 factory
+                    // layout can fit the full status readout over two rows.
+                    let stacked = gp180 && rw < 96 && rh >= 22;
+                    let compact = gp180 && rw < 107;
+                    let line_h = if stacked { 22 } else if gp180 { 11 } else { 7 };
+                    let ty = y + rh.saturating_sub(line_h) / 2;
+                    let right = if gp180 && rh < 11 {
+                        x
+                    } else if gp180 && !stacked {
+                        x + rw.saturating_sub(35)
+                    } else {
+                        x + rw
+                    };
                     let mut cx = x + 4;
-                    if cx + 14 <= x + rw {
+                    if cx + 14 <= right {
                         lcd_draw_bytes(sink, cx, ty, b"BT", if state.bt_active { BLUE } else { BORDER }, fill_card, 1);
-                        cx += 18;
+                        cx += if compact { 16 } else { 18 };
                     }
-                    if cx + 20 <= x + rw {
+                    if cx + 20 <= right {
                         lcd_draw_bytes(sink, cx, ty, b"USB", if state.usb_configured { GREEN } else { MUTED }, fill_card, 1);
-                        cx += 24;
+                        cx += if compact { 21 } else { 24 };
                     }
-                    if cx + 24 <= x + rw {
-                        let bar_w = 20u16;
+                    let bar_w = if compact { 16u16 } else { 20 };
+                    if cx + bar_w + 4 <= right {
                         let fill = (((state.cpu_pct.min(100) as u16) * bar_w + 50) / 100).clamp(1, bar_w);
                         let cpu_col = if state.dsp_warn >= 2 || state.cpu_pct >= 88 { RED } else if state.dsp_warn == 1 || state.cpu_pct >= 70 { AMBER } else { GREEN };
                         draw_h_bar(sink, cx, ty + 1, bar_w, 5, fill, cpu_col, TROUGH);
                         cx += 26;
                     }
-                    if cx + 24 <= x + rw {
+                    if stacked {
+                        let inset = rw.saturating_sub(54) / 2;
+                        draw_gp180_battery(sink, state, x + inset, ty + 11, rw - inset, fill_card);
+                    } else if gp180 && rh >= 11 {
+                        draw_gp180_battery(sink, state, right, ty, rw.min(35), fill_card);
+                    } else if !gp180 && cx + 24 <= x + rw {
                         let mut bbuf = *b"100%";
                         format_u16_pad(state.battery_pct.min(100) as u16, &mut bbuf[0..3], 3);
-                        if gp180 { bbuf = *b" -- "; }
                         lcd_draw_bytes(sink, cx, ty, &bbuf, if state.battery_pct <= 20 { RED } else { GREEN }, fill_card, 1);
                     }
                 }
