@@ -19,6 +19,7 @@ categories = ["embedded", "multimedia::audio", "hardware-support"]
 [features]
 default = []
 hw-tests = []
+gp180-update = ["opengp150-core/gp180-board"]
 
 [[bin]]
 name = "opengp150"
@@ -27,6 +28,11 @@ path = "src/main.rs"
 [[bin]]
 name = "gp150-suite"
 path = "src/bin/gp150-suite.rs"
+
+[[bin]]
+name = "gp180-update"
+path = "src/bin/gp180-update.rs"
+required-features = ["gp180-update"]
 
 [dependencies]
 btleplug = "0.11"
